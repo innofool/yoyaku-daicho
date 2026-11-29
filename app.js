@@ -659,7 +659,7 @@
     }
     S.grid = g;
     const wrap = $('#l-time');
-    const focus = picking && P.f.start ? toMin(P.f.start) : (S.date === S.today ? new Date().getHours() * 60 : toMin(st.open));
+    const focus = picking && P.f.start ? toMin(P.f.start) : (S.date === S.today ? new Date().getHours() * 60 : toMin(dayHours[0] ? dayHours[0].open : S.boot.settings.open));
     if (picking || S.scrollKey !== S.date) { wrap.scrollLeft = Math.max(0, px(focus) - 2 * slot); S.scrollKey = S.date; }
   }
 
@@ -1606,7 +1606,28 @@
 
   // ---------- CSVダウンロード ----------
   // トレタなどの顧客CSVを取り込む（ファイルはこの端末の中だけで読む。外へは送らない）
-  function importSection() {
+  // トレタのCSVの取り込み（顧客・予約）。kind で中身を切り替える
+  const IMPORTS = {
+    customers: {
+      title: 'トレタの顧客データを取り込む', noun: 'お客様', fields: () => C.IMPORT_FIELDS, guess: (hd) => C.guessImportMap(hd),
+      need: ['lastName', 'firstName', 'lastKana', 'firstKana', 'phone'], needMsg: 'お名前か電話番号の列を、どこかに当てはめてください',
+      intro: 'トレタの管理画面で書き出した「顧客」のCSVを選んでください。ファイルはこの端末の中だけで読み、外には送りません。取り込んだあと、CSVのファイルは消してください。',
+      rule: '同じお客様（トレタの顧客ID、または同じ電話番号でお名前が合う方）は、1人にまとめます。CSVの空の欄で、今入っている情報は消しません。取り込む前の台帳は、念のため自動の控えに預け直します。',
+      run: (body, m) => L.importCustomers(body, m),
+      done: (r) => '取り込みました：新しく ' + r.added + '件・まとめた（更新） ' + r.updated + '件・飛ばした ' + r.skipped + '件',
+    },
+    reservations: {
+      title: 'トレタの予約データを取り込む', noun: '予約', fields: () => C.RES_IMPORT_FIELDS, guess: (hd) => C.guessResMap(hd),
+      need: ['start'], needMsg: '「予約時間」の列を、「予約の日時」に当てはめてください',
+      intro: 'トレタの管理画面で書き出した「予約」のCSVを選んでください。先に「トレタの顧客データを取り込む」と、設定のテーブル（トレタと同じ名前）を済ませておくと、お客様とテーブルがそのままつながります。ファイルはこの端末の中だけで読み、外には送りません。取り込んだあと、CSVのファイルは消してください。',
+      rule: '今日から先の予約だけを取り込みます（過去の来店は、顧客データの来店回数に入っているため）。キャンセル・No Show・ご来店済みの予約は取り込みません。同じ予約ID（トレタ）は、もう一度取り込んでも1件のままです。テーブルは名前でつなぎ、合わない時はウェイティングに入れます。取り込む前の台帳は、念のため自動の控えに預け直します。',
+      run: (body, m) => L.importReservations(body, m),
+      done: (r) => '取り込みました：新しく ' + r.added + '件・入れ替え ' + r.updated + '件。取り込まなかった予約：過去 ' + r.past + '件・キャンセル／No Show ' + r.cancelled + '件・ご来店済み ' + r.visited + '件・読めなかった ' + r.skipped + '件'
+        + (r.noTable ? '。テーブルが決まっていない予約 ' + r.noTable + '件（ウェイティング）' : '') + (r.overlaps ? '。テーブルが重なる予約 ' + r.overlaps + '件（予約台帳の！で確かめてください）' : ''),
+    },
+  };
+  function importSection(kind) {
+    const K = IMPORTS[kind || 'customers'];
     const fileIn = h('input', { type: 'file', accept: '.csv,text/csv' });
     const area = h('div');
     const go = (fn) => async () => { try { await fn(); } catch (e) { fail(e); } };
@@ -1619,10 +1640,10 @@
         let text;
         try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (e) { text = new TextDecoder('shift_jis').decode(buf); }
         const rows = C.parseCsv(text);
-        if (rows.length < 2) throw new Error('お客様の行が見つかりません（1行目が見出し、2行目からお客様の形のCSVを選んでください）');
+        if (rows.length < 2) throw new Error(K.noun + 'の行が見つかりません（1行目が見出し、2行目から' + K.noun + 'の形のCSVを選んでください）');
         const header = rows[0], body = rows.slice(1);
-        const map = C.guessImportMap(header);
-        const opts = [['', '（入れない）'], ...C.IMPORT_FIELDS.map(([k, label]) => [k, label])];
+        const map = K.guess(header);
+        const opts = [['', '（入れない）'], ...K.fields().map(([k, label]) => [k, label])];
         const sels = header.map((name, j) => {
           const s = h('select', { 'aria-label': name + 'を入れる所' }, opts.map(([k, label]) => h('option', { value: k, text: label })));
           s.value = map[j] || '';
@@ -1630,27 +1651,27 @@
         });
         const used = map.filter(Boolean).length;
         area.append(
-          h('p', { text: '「' + f.name + '」：お客様 ' + body.length + '件・列 ' + header.length + '個（そのうち ' + used + '個を自動で当てはめました）' }),
+          h('p', { text: '「' + f.name + '」：' + K.noun + ' ' + body.length + '件・列 ' + header.length + '個（そのうち ' + used + '個を自動で当てはめました）' }),
           h('details', { open: used < 10 }, h('summary', { text: '列の当てはめを確かめる・直す' }),
             h('div', { class: 'table-wrap', style: 'max-height:360px' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', { text: 'CSVの列' }), h('th', { text: '台帳の項目' }))),
               h('tbody', null, header.map((name, j) => h('tr', null, h('td', { text: name || '（見出しなし）' }), h('td', null, sels[j]))))))),
-          h('p', { class: 'hint', text: '同じお客様（トレタの顧客ID、または同じ電話番号でお名前が合う方）は、1人にまとめます。CSVの空の欄で、今入っている情報は消しません。取り込む前の台帳は、念のため自動の控えに預け直します。' }),
+          h('p', { class: 'hint', text: K.rule }),
           h('div', { class: 'actions' }, h('button', { class: 'primary', text: 'このCSVを取り込む', onclick: go(async () => {
             const m = sels.map((s) => s.value);
-            if (!m.some((k) => ['lastName', 'firstName', 'lastKana', 'firstKana', 'phone'].includes(k))) throw new Error('お名前か電話番号の列を、どこかに当てはめてください');
-            if (!(await ask('お客様を取り込みます', body.length + '件のお客様を取り込みます。\n取り込んだ内容は、ほかの端末にも届きます。', { ok: '取り込む' }))) return;
+            if (!m.some((k) => K.need.includes(k))) throw new Error(K.needMsg);
+            if (!(await ask(K.noun + 'を取り込みます', body.length + '件の' + K.noun + 'を取り込みます。\n取り込んだ内容は、ほかの端末にも届きます。', { ok: '取り込む' }))) return;
             if (acct) { try { await acct.autoBackup(L.db, true); } catch (e) { /* つながっていない時は、この端末の今日の控えが残る */ } }
-            const r = L.importCustomers(body, m);
+            const r = K.run(body, m);
             await persist();
             fileIn.value = '';
-            area.replaceChildren(...[h('p', { text: '取り込みました：新しく ' + r.added + '件・まとめた（更新） ' + r.updated + '件・飛ばした ' + r.skipped + '件' }),
+            area.replaceChildren(...[h('p', { text: K.done(r) }),
               r.problems.length ? h('details', null, h('summary', { text: '確かめてほしい行（' + r.problems.length + '件）' }), h('ul', null, r.problems.map((x) => h('li', { text: x })))) : null].filter(Boolean));
             toast('取り込みました');
           }) })));
       } catch (e) { area.replaceChildren(h('p', { class: 'err', text: e.message })); }
     });
-    return h('div', { class: 'csv-sec' }, h('h3', { text: 'トレタの顧客データを取り込む' }),
-      h('p', { class: 'hint', text: 'トレタの管理画面で書き出した「顧客」のCSVを選んでください。ファイルはこの端末の中だけで読み、外には送りません。取り込んだあと、CSVのファイルは消してください。' }),
+    return h('div', { class: 'csv-sec' }, h('h3', { text: K.title }),
+      h('p', { class: 'hint', text: K.intro }),
       h('div', { class: 'opts' }, fileIn), area);
   }
 
@@ -1678,7 +1699,8 @@
       h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, ['ファイル名', '更新日', ''].map((x) => h('th', { text: x })))),
         h('tbody', null, months.reverse().map((ym) => h('tr', null, h('td', { text: ym.replace('-', '_') + '.csv' }), h('td', { text: lastUpd(ym) }),
           h('td', null, h('button', { class: 'primary', text: 'ダウンロード', onclick: () => dl(ym + '-01', C.addDays(C.ymAdd(ym, 1) + '-01', -1), ym.replace('-', '_') + '.csv') })))))))),
-    importSection(),
+    importSection('customers'),
+    importSection('reservations'),
     h('div', { class: 'csv-sec' }, h('h3', { text: 'レジ連携用CSV（お名前・電話番号は入りません）' }), h('p', { class: 'hint', text: 'レジ（POS）のデータと突き合わせて、お客様ごとの注文の傾向を分析する時に使います。' }),
       (() => { const a = h('input', { type: 'date', value: S.today.slice(0, 8) + '01' }), b = h('input', { type: 'date', value: S.today }); return h('div', { class: 'opts' }, a, h('span', { text: '〜' }), b, h('button', { text: '書き出す', onclick: async () => { try { const csv = L.posLinkCsv(a.value, b.value); await persist(); const r = await shareOrDownload('レジ連携用_' + a.value + '_' + b.value + '.csv', new Blob([csv], { type: 'text/csv' })); if (r !== 'aborted') toast('書き出しました'); } catch (e) { fail(e); } } })); })()));
   }

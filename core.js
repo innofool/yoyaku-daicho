@@ -135,6 +135,72 @@
     if (used.size < 5 && header.length === TORETA_ORDER.length) return [...TORETA_ORDER];
     return map;
   }
+  // ---------- トレタの予約CSV ----------
+  // 本人が見せてくれたトレタの予約CSVの見出し（2026-11-29）に合わせる
+  const RES_IMPORT_FIELDS = [
+    ['toretaResId', '予約ID（トレタ）', (n) => n === '予約id'],
+    ['shopName', '店舗名', (n) => n === '店舗名'],
+    ['shopId', '店舗ID', (n) => n === '店舗id'],
+    ['start', '予約の日時', (n) => n === '予約時間' || n === '予約日時' || n === '来店日時'],
+    ['lastKana', 'せい', (n) => /^姓\((かな|カナ|ふりがな|フリガナ)/.test(n)],
+    ['firstKana', 'めい', (n) => /^名\((かな|カナ|ふりがな|フリガナ)/.test(n)],
+    ['lastName', '姓', (n) => n === '姓'],
+    ['firstName', '名', (n) => n === '名'],
+    ['company', '会社名', (n) => n === '会社名'],
+    ['guestsMin', '人数（最小）', (n) => n.startsWith('人数(最小')],
+    ['guests', '人数（最大）', (n) => n.startsWith('人数(最大') || n === '人数'],
+    ['phone', '携帯番号1', (n) => n === '電話番号1' || n === '電話番号'],
+    ['phone2', '携帯番号2', (n) => n === '電話番号2'],
+    ['email', 'メールアドレス1', (n) => n === 'メールアドレス1' || n === 'メールアドレス'],
+    ['email2', 'メールアドレス2', (n) => n === 'メールアドレス2'],
+    ['tables', 'テーブル', (n) => n === 'テーブル'],
+    ['tags', '予約タグ', (n) => n === 'タグ' || n === '予約タグ'],
+    ['opt1', 'オプション項目1（メモへ）', (n) => n === 'オプション項目1'],
+    ['opt2', 'オプション項目2（メモへ）', (n) => n === 'オプション項目2'],
+    ['memo', 'メモ', (n) => n === 'メモ'],
+    ['receivedAt', '受付時間', (n) => n === '受付時間' || n === '受付日時'],
+    ['latestAt', '最新受付時間', (n) => n === '最新受付時間'],
+    ['staff', '担当者', (n) => n === '担当者'],
+    ['cancel', 'キャンセル', (n) => n === 'キャンセル'],
+    ['cancelReason', 'キャンセル理由', (n) => n === 'キャンセル理由'],
+    ['cancelNote', 'キャンセル備考', (n) => n === 'キャンセル備考'],
+    ['webRef', 'Web予約リンク元', (n) => n.startsWith('web予約リンク元')],
+    ['source', '予約経路', (n) => n.startsWith('経路(') || n === '経路'],
+    ['courses', 'コース', (n) => n === 'コース'],
+    ['courseTotal', 'コース金額合計', (n) => n.startsWith('コース金額')],
+    ['amount', 'ご利用金額', (n) => n.startsWith('ご利用金額')],
+    ['resName', 'ご予約名', (n) => n === 'ご予約名'],
+    ['adultsMin', '大人（最小）', (n) => n.startsWith('大人(最小')],
+    ['adults', '大人（最大）', (n) => n.startsWith('大人(最大')],
+    ['kidsMin', 'お子様（最小）', (n) => n.startsWith('お子様(最小')],
+    ['kids', 'お子様（最大）', (n) => n.startsWith('お子様(最大')],
+    ['sourceKey', '経路キー', (n) => n === '経路キー'],
+    ['end', '予約終了（退店）時間', (n) => n.startsWith('予約終了')],
+    ['custIds', '顧客IDリスト', (n) => n.startsWith('顧客id')],
+    ['visit', '来店ステータス', (n) => n.startsWith('来店ステータス')],
+  ];
+  const TORETA_RES_ORDER = RES_IMPORT_FIELDS.map(([k]) => k);
+  function guessMapBy(header, fields, order) {
+    const used = new Set();
+    const map = header.map((h0) => {
+      const n = String(h0 || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+      const hit = fields.find(([k, , test]) => !used.has(k) && test(n));
+      if (!hit) return '';
+      used.add(hit[0]); return hit[0];
+    });
+    if (used.size < 5 && header.filter((x) => String(x || '').trim()).length === order.length) return header.map((x, i) => order[i] || '');
+    return map;
+  }
+  function guessResMap(header) { return guessMapBy(header, RES_IMPORT_FIELDS, TORETA_RES_ORDER); }
+  // 「2026/12/05 18:00」などから日付と時刻を取り出す
+  function dateTimeIn(text) {
+    const m = /(\d{4})\s*[\/\-.年]\s*(\d{1,2})\s*[\/\-.月]\s*(\d{1,2})日?(?:\s*(?:\([^)]{1,3}\))?\s*(\d{1,2})\s*[:時]\s*(\d{2}))?/.exec(String(text || '').normalize('NFKC'));
+    if (!m) return null;
+    const d = m[1] + '-' + pad(+m[2]) + '-' + pad(+m[3]);
+    if (!isDate(d)) return null;
+    return { d, t: m[4] != null && +m[4] < 30 && +m[5] < 60 ? pad(+m[4]) + ':' + m[5] : '' };
+  }
+
   // 「ご予約履歴」の中の日付（2024/5/3・2024-05-03・2024年5月3日）を取り出す
   function datesIn(text) {
     const out = new Set();
@@ -776,6 +842,124 @@
       return res;
     }
 
+    // ---------- トレタの予約CSVから取り込む ----------
+    // 今日から先の予約だけを取り込む（過去の来店は顧客データの来店回数に入っているので、二重に数えない）。
+    // キャンセル・No Show・ご来店済みの予約は取り込まない。同じトレタの予約IDは、もう一度取り込んでも1件のまま（直した所は入れ替える）
+    importReservations(rows, map) {
+      if (!Array.isArray(rows) || !Array.isArray(map)) throw bad('取り込むデータが正しくありません');
+      if (rows.length > 20000) throw bad('一度に取り込めるのは2万件までです');
+      const d = this.db, today = localDate();
+      const res = { added: 0, updated: 0, past: 0, cancelled: 0, visited: 0, skipped: 0, noTable: 0, overlaps: 0, problems: [] };
+      const note = (msg) => { if (res.problems.length < 80) res.problems.push(msg); };
+      const nk = (x) => String(x || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+      const tableBy = new Map(d.tables.map((t) => [nk(t.name), t]));
+      const courseBy = d.courses.map((c) => [nk(c.name), c]);
+      const byTid = new Map();
+      for (const c of d.customers) for (const im of impsOf(c)) if (im.id) byTid.set(String(im.id), c);
+      const byRes = new Map(d.reservations.filter((r) => r.toretaId).map((r) => [r.toretaId, r]));
+      const num = (x, dflt) => { const t = String(x == null ? '' : x).normalize('NFKC').replace(/[^\d]/g, ''); return t === '' ? dflt : Math.min(+t, 300); };
+      const yes = (x) => { const t = String(x || '').normalize('NFKC').trim(); return !!t && !/^(0|false|no|いいえ|なし|-|ー)$/i.test(t); };
+      const srcOf = (x) => {
+        const t = String(x || '').normalize('NFKC');
+        if (!t.trim()) return '電話';
+        if (/電話|tel|phone/i.test(t)) return '電話';
+        if (/walk|ウォーク|飛び込み|店頭|来店/i.test(t)) return 'ウォークイン';
+        if (/line/i.test(t)) return 'LINE';
+        if (/web|ネット|yahoo|食べログ|tabelog|ぐるなび|gnavi|一休|ikyu|hot\s*pepper|ホットペッパー|google|retty|ozmall|オズモール|instagram|予約サイト/i.test(t)) return 'ネット予約';
+        return 'その他';
+      };
+      rows.forEach((row, i) => {
+        const line = (i + 2) + '行目';
+        const v = {};
+        map.forEach((k, j) => { if (k && row[j] != null) v[k] = str(row[j], k === 'memo' ? 1000 : 300); });
+        if (!Object.values(v).some(Boolean)) return;
+        const at = dateTimeIn(v.start);
+        if (!at || !at.t) { res.skipped++; note(line + '：予約の日時が読めないので飛ばしました'); return; }
+        if (at.d < today) { res.past++; return; }
+        if (yes(v.cancel)) { res.cancelled++; return; }
+        const vs = String(v.visit || '').normalize('NFKC');
+        if (/no[\s_-]*show|ノーショー|無断/i.test(vs) || /^(キャンセル|cancel)/i.test(vs)) { res.cancelled++; return; }
+        if (/退店|着席|来店済|visited|seated|checked/i.test(vs) || (/来店/.test(vs) && !/未来店|来店前|予定/.test(vs))) { res.visited++; return; }
+        // 終わりの時刻（日付をまたぐ時は 24時を足す）
+        const slot = slotAt(this.db.settings, at.d, at.t);
+        let stayMin = slot.stay;
+        const e = dateTimeIn(v.end) || (/(\d{1,2}):(\d{2})/.exec(String(v.end || '').normalize('NFKC')) ? { d: at.d, t: (() => { const m2 = /(\d{1,2}):(\d{2})/.exec(String(v.end).normalize('NFKC')); return pad(+m2[1]) + ':' + m2[2]; })() } : null);
+        if (e && e.t) {
+          let em = toMin(e.t) + (e.d > at.d ? 24 * 60 : 0);
+          if (em <= toMin(at.t) && !(e.d > at.d)) em += 24 * 60;
+          const st = em - toMin(at.t);
+          if (st >= 15 && st <= 720) stayMin = st;
+        }
+        // テーブル（名前でつなぐ。全部の名前で合わなければ区切って探す）
+        let tableIds = [];
+        const tRaw = String(v.tables || '').trim();
+        if (tRaw) {
+          const whole = tableBy.get(nk(tRaw));
+          if (whole) tableIds = [whole.id];
+          else {
+            const miss = [];
+            for (const part of tRaw.split(/[,、，/／|｜\n・\s]+/).filter(Boolean)) { const t = tableBy.get(nk(part)); if (t) tableIds.push(t.id); else miss.push(part); }
+            if (miss.length) note(line + '（' + at.d.replace(/-/g, '/') + ' ' + at.t + '）：テーブル「' + miss.join('・') + '」が台帳にないので、' + (tableIds.length ? 'ほかのテーブルだけ' : 'ウェイティング') + 'に入れました');
+          }
+        }
+        if (!tableIds.length) res.noTable++;
+        // 人数：大人・お子様の欄があればそれを、なければ「人数」を使う
+        const adults = num(v.adults, null), kids = num(v.kids, 0) || 0;
+        let input;
+        if (adults != null && adults + kids > 0) input = { adults, adultsMin: num(v.adultsMin, adults), kids, kidsMin: num(v.kidsMin, kids) };
+        else {
+          const g = num(v.guests, null) || num(v.guestsMin, null) || 1;
+          input = { adults: g, adultsMin: Math.min(num(v.guestsMin, g), g), kids: 0, kidsMin: 0 };
+        }
+        if (input.adultsMin > input.adults) input.adultsMin = input.adults;
+        if (input.kidsMin > input.kids) input.kidsMin = input.kids;
+        const guests = input.adults + input.kids;
+        // コース：台帳にあるコースの名前と合えばコースに、合わなければメモに残す
+        const courses = [], courseMemo = [];
+        for (const part of String(v.courses || '').split(/[,、，\n]+/).map((x) => x.trim()).filter(Boolean)) {
+          const cm = /^(.*?)[\s]*(?:[×xX＊*]\s*(\d+)|\((\d+)\s*名?\)|（(\d+)\s*名?）|(\d+)\s*名)\s*$/.exec(part.normalize('NFKC'));
+          const name = cm ? cm[1].trim() : part, count = cm ? +(cm[2] || cm[3] || cm[4] || cm[5]) : guests;
+          const hit = courseBy.find(([n]) => n === nk(name)) || courseBy.find(([n]) => n && (nk(name).includes(n) || n.includes(nk(name))));
+          if (hit && courses.length < 10) courses.push({ courseId: hit[1].id, count: Math.min(count || guests, 300) });
+          else courseMemo.push(part);
+        }
+        const source = srcOf(v.source || v.sourceKey);
+        const nameIn = [v.lastName, v.firstName].filter(Boolean).join(' ');
+        const memo = [v.memo,
+          v.opt1 && 'オプション1：' + v.opt1, v.opt2 && 'オプション2：' + v.opt2,
+          courseMemo.length && 'コース：' + courseMemo.join('、') + (v.courseTotal ? '（コース金額 ' + v.courseTotal + '）' : ''),
+          v.resName && normText(v.resName) !== normText(nameIn) && 'ご予約名：' + v.resName,
+          (source === 'ネット予約' || source === 'その他') && v.source && '経路：' + v.source,
+        ].filter(Boolean).join('\n');
+        const tags = String(v.tags || '').split(/[,、，/／|｜\n]+/).map((x) => x.trim()).filter(Boolean);
+        // お客様：トレタの顧客IDで、取り込んだお客様とつなぐ。なければ電話番号とお名前で探す（なければ新しく登録）
+        let customerId = null;
+        for (const id of String(v.custIds || '').split(/[^0-9A-Za-z_-]+/).filter(Boolean)) { const c = byTid.get(id); if (c) { customerId = c.id; break; } }
+        const cust = {};
+        if (!customerId) {
+          for (const k of ['lastName', 'firstName', 'lastKana', 'firstKana', 'phone', 'phone2', 'company']) if (v[k]) cust[k] = v[k];
+          for (const k of ['email', 'email2']) if (v[k] && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v[k])) cust[k] = v[k];
+        }
+        const cur = v.toretaResId ? byRes.get(v.toretaResId) : null;
+        try {
+          const out = this.saveReservation({
+            date: at.d, time: at.t, stayMin, resetMin: cur ? cur.resetMin : slot.reset, ...input, tableIds, courses, source, memo, tags,
+            staff: v.staff || '', status: 'booked', allowOverlap: true,
+            ...(customerId ? { customerId } : cur && !Object.keys(cust).length ? {} : { customer: cust }),
+          }, cur ? cur.id : undefined);
+          const r = d.reservations.find((x) => x.id === out.reservation.id);
+          if (v.toretaResId) { r.toretaId = v.toretaResId; byRes.set(v.toretaResId, r); }
+          const rec = dateTimeIn(v.receivedAt);
+          if (!cur && rec) r.createdAt = rec.d + 'T' + (rec.t || '00:00') + ':00+09:00';
+          if (out.reservation.flags && out.reservation.flags.includes('重複')) res.overlaps++;
+          if (cur) res.updated++; else res.added++;
+        } catch (err) { res.skipped++; note(line + '（' + at.d.replace(/-/g, '/') + ' ' + at.t + '）：' + err.message); }
+      });
+      this._log('予約をCSVから取り込み', '追加' + res.added + '・更新' + res.updated + '・過去' + res.past + '・取消' + res.cancelled + '・来店済み' + res.visited + '・飛ばした' + res.skipped);
+      this.changed();
+      return res;
+    }
+
     // ---------- 予約 ----------
     _occEnd(r) { return toMin(r.time) + r.stayMin + (r.resetMin || 0); }
 
@@ -1205,7 +1389,7 @@
     }
   }
 
-  const api = { Ledger, emptyDb, SOURCES, STATUSES, normPhone, normText, localDate, toMin, toTime, isDate, addDays, ymAdd, monday, WALKIN, parseCsv, guessImportMap, IMPORT_FIELDS, datesIn, historyIn, defaultHours, hoursFor, slotAt, hoursText, weekday };
+  const api = { Ledger, emptyDb, SOURCES, STATUSES, normPhone, normText, localDate, toMin, toTime, isDate, addDays, ymAdd, monday, WALKIN, parseCsv, guessImportMap, IMPORT_FIELDS, RES_IMPORT_FIELDS, guessResMap, dateTimeIn, datesIn, historyIn, defaultHours, hoursFor, slotAt, hoursText, weekday };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.YoyakuCore = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
