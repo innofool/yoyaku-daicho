@@ -1558,8 +1558,25 @@
     // 来店した予約が、そのお客様の何回目の来店か（トレタから取り込んだ回数のあとに数える）
     _visitOrder() {
       const per = new Map(), out = new Map();
-      for (const c of this.db.customers) { const n = impsOf(c).reduce((k, im) => k + (im.visits || 0), 0); if (n) per.set(c.id, n); }
       const impDays = this._impDays();
+      // トレタから取り込んだ過去の来店（トレタの来店回数に入っている分）にも番号を付ける。
+      // いちばん新しい来店が「トレタの来店回数」回目、その前が1つ少ない回、…と、新しいほうから数える
+      const pastBy = new Map();
+      for (const r of this.db.reservations) {
+        if (!r.customerId || !VISITED.has(r.status) || !this._countedInImp(r, impDays)) continue;
+        if (!pastBy.has(r.customerId)) pastBy.set(r.customerId, []);
+        pastBy.get(r.customerId).push(r);
+      }
+      for (const c of this.db.customers) {
+        const n = impsOf(c).reduce((k, im) => k + (im.visits || 0), 0);
+        if (n) per.set(c.id, n);
+        const past = pastBy.get(c.id);
+        if (past) {
+          past.sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+          const top = Math.max(n, past.length);
+          past.forEach((r, i) => out.set(r.id, Math.max(1, top - (past.length - 1 - i))));
+        }
+      }
       const list = this.db.reservations.filter((r) => r.customerId && VISITED.has(r.status) && !this._countedInImp(r, impDays))
         .sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
       for (const r of list) { const n = (per.get(r.customerId) || 0) + 1; per.set(r.customerId, n); out.set(r.id, n); }

@@ -1419,8 +1419,18 @@
     return h('div', { class: 'table-wrap' + (opt && opt.flat ? '' : ''), style: 'border:none' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, head.map((x, i) => h('th', { class: i && !(opt && opt.left) ? 'num' : '', text: x })))),
       h('tbody', null, rows.map((r) => h('tr', { class: r.total ? 'total' : '' }, r.cells.map((x, i) => h('td', { class: i && !(opt && opt.left) ? 'num' : '' }, x)))))));
   }
+  // 分析で選べる年：予約のある最初の年（取り込んだ過去の予約も含む）から、来年まで
+  function yearList() {
+    const now = +S.today.slice(0, 4);
+    let first = now - 2;
+    for (const r of L.db.reservations) { const y = +r.date.slice(0, 4); if (y && y < first) first = y; }
+    first = Math.max(first, 2000);
+    const out = [];
+    for (let y = first; y <= now + 1; y++) out.push(y);
+    return out;
+  }
   function ymSelects(ym, onApply, label) {
-    const ysel = h('select', null, [-2, -1, 0, 1].map((n) => { const y = +S.today.slice(0, 4) + n; return h('option', { value: y, text: y }); }));
+    const ysel = h('select', null, yearList().map((y) => h('option', { value: y, text: y })));
     const msel = h('select', null, Array.from({ length: 12 }, (_, i) => h('option', { value: i + 1, text: i + 1 })));
     ysel.value = +ym.slice(0, 4); msel.value = +ym.slice(5, 7);
     return [label ? h('span', { text: label }) : null, ysel, h('span', { text: '年' }), msel, h('span', { text: '月' }), { ysel, msel, onApply }];
