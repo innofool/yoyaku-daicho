@@ -1366,21 +1366,57 @@
     }
   }
   // トレタの「ご予約履歴」を、新しい順に「何回目・日時・店名・状態」で並べる
-  function toretaHistory(im) {
+  // トレタの「ご予約履歴」の表。行を押すと、その日の予約の中身（人数・テーブル・コース・メモなど）を下に開く。
+  // 中身は、トレタの予約を取り込んだ予約（この台帳の予約）から出す
+  function toretaHistory(im, history, c) {
     const day = im.day || (im.at || '').slice(0, 10);
     const rows = im.hist.slice().reverse();
     const visited = rows.filter((e) => !e.x && e.d <= day).length;
     let n = im.visits; // いちばん新しい来店が「来店回数」回目。履歴が一部だけの時も、新しいほうから数える
-    const out = rows.map((e) => {
+    const used = new Set();
+    const findRes = (e) => {
+      const same = (history || []).filter((r) => r.date === e.d && !used.has(r.id));
+      const r = same.find((x) => e.t && x.time === e.t) || same[0] || null;
+      if (r) used.add(r.id);
+      return r;
+    };
+    const detail = (e, r, st) => {
+      if (!r) {
+        return h('div', { class: 'th-detail' },
+          h('div', { text: dShort(e.d + (e.t ? ' ' + e.t : '')) + '　' + (e.s || im.shop || '') + '　' + st }),
+          h('p', { class: 'hint', text: 'この日の予約の中身（人数・テーブル・コース・メモなど）は、まだ台帳に入っていません。トレタの予約のExcelを「過去の予約も取り込む」に印を付けて取り込むと、ここに出ます。' }));
+      }
+      const line = (label, v) => (v ? h('div', { class: 'th-l' }, h('span', { class: 'muted', text: label }), h('span', { text: v })) : null);
+      return h('div', { class: 'th-detail' },
+        line('日時', dShort(r.date + ' ' + r.time) + '〜' + toTime(toMin(r.time) + r.stayMin)),
+        line('人数', guestsText(r)),
+        line('テーブル', tableNames(r.tableIds) || 'ウェイティング（席なし）'),
+        line('コース', r.courses.map((x) => courseName(x.courseId) + (x.count ? ' ×' + x.count : '')).filter(Boolean).join('、')),
+        line('予約経路', r.source),
+        line('予約タグ', r.tags.join('・')),
+        line('担当者', r.staff),
+        line('状態', STATUS[r.status] || st),
+        r.memo ? h('div', { class: 'th-l' }, h('span', { class: 'muted', text: 'メモ' }), h('span', { class: 'th-memo', text: r.memo })) : null,
+        h('div', { class: 'actions' }, h('button', { type: 'button', text: 'この予約を開く', onclick: () => openReservation({ ...r, customer: c, flags: r.flags || [] }) })));
+    };
+    const out = rows.flatMap((e) => {
       let no = '', st = 'ご来店', cls = '';
       if (e.x === 'cancel') { st = '取消'; cls = 'muted'; }
       else if (e.x === 'noshow') { st = 'No Show'; cls = 'err'; }
       else if (e.d > day) { st = '予定（取り込んだ時点）'; cls = 'muted'; }
       else { no = n + '回目'; n--; }
-      return h('tr', { class: cls }, h('td', { text: no }), h('td', { text: dShort(e.d + (e.t ? ' ' + e.t : '')) }), h('td', { text: e.s || im.shop || '' }), h('td', { text: st }));
+      const r = findRes(e);
+      const more = h('tr', { class: 'th-more', hidden: true }, h('td', { colspan: 4 }));
+      const row = h('tr', { class: 'click ' + cls, title: '押すと詳しく出ます', onclick: () => {
+        if (more.hidden) more.firstChild.replaceChildren(detail(e, r, st));
+        more.hidden = !more.hidden;
+        row.classList.toggle('open', !more.hidden);
+      } }, h('td', { text: no }), h('td', null, dShort(e.d + (e.t ? ' ' + e.t : '')), r ? h('span', { class: 'th-dot', title: '中身あり', text: ' ●' }) : ''), h('td', { text: e.s || im.shop || '' }), h('td', { text: st + ' ›' }));
+      return [row, more];
     });
     return h('div', null,
       h('p', { text: 'ご予約履歴 ' + im.hist.length + '件（うちご来店 ' + visited + '件）' + (visited < im.visits ? '。履歴に載っていない古い来店が ' + (im.visits - visited) + '回あります' : '') }),
+      h('p', { class: 'hint', text: '行を押すと、その日の人数・テーブル・コース・メモなどが出ます（●は中身が台帳に入っている日）。' }),
       h('div', { class: 'table-wrap', style: 'max-height:420px;overflow:auto' }, h('table', { class: 'tbl' },
         h('thead', null, h('tr', null, ['回目', 'ご来店日時', '店名', '状態'].map((x) => h('th', { text: x })))),
         h('tbody', null, out))));
@@ -1701,7 +1737,7 @@
           h('p', { text: '来店 ' + imported.visits + '回・キャンセル ' + imported.cancels + '回・No Show ' + imported.noshows + '回' + (imported.registeredAt ? '・トレタに登録 ' + imported.registeredAt.replace(/-/g, '/') : '') }),
           h('p', { class: 'hint', text: '上の「来店の履歴」の回数には、この回数も足してあります。取り消した予約と、取り込んだ日より先の予約は、来店に数えていません。'
             + (imported.tv != null ? '（トレタの「来店回数（来店予定を含む）」は ' + imported.tv + '回）' : '') }),
-          imported.hist ? toretaHistory(imported) : imported.dates.length ? h('p', { text: '予約履歴の日付：' + imported.dates.slice().reverse().slice(0, 30).map((d) => d.replace(/-/g, '/')).join('、') + (imported.dates.length > 30 ? ' ほか' : '') }) : null,
+          imported.hist ? toretaHistory(imported, history, c) : imported.dates.length ? h('p', { text: '予約履歴の日付：' + imported.dates.slice().reverse().slice(0, 30).map((d) => d.replace(/-/g, '/')).join('、') + (imported.dates.length > 30 ? ' ほか' : '') }) : null,
           imported.raw ? h('details', null, h('summary', { text: 'トレタの「ご予約履歴」の原文を見る' }), h('div', { style: 'white-space:pre-wrap;font-size:12px;margin-top:6px', text: imported.raw })) : null));
       }
     }

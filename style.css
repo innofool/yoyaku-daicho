@@ -426,3 +426,11 @@ hr.thin { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .ms[open] summary { margin-bottom: 8px; }
 .ms-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
 .ms-q { flex: 1; min-width: 200px; }
+
+/* トレタのご予約履歴：行を押すと出る中身 */
+.tbl tr.open td { background: var(--blue-weak); }
+.th-dot { color: var(--blue); font-size: 10px; }
+.th-more td { background: #f9fafb; }
+.th-detail { display: grid; gap: 4px; padding: 4px 2px; font-size: 13px; }
+.th-l { display: grid; grid-template-columns: 6em 1fr; gap: 8px; }
+.th-memo { white-space: pre-wrap; }
