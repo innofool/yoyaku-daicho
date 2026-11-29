@@ -808,17 +808,34 @@
       if (nm.length >= 2) keys.push(['name', nm]); else if (kn.length >= 2) keys.push(['name', kn]);
       return keys;
     }
+    // お客様がどこから来たか（統合の候補で見分けるための印）
+    _origins() {
+      const resBy = new Map();
+      for (const r of this.db.reservations) {
+        if (!r.customerId) continue;
+        const o = resBy.get(r.customerId) || { toreta: 0, own: 0 };
+        if (r.src === 'toreta' || r.toretaId) o.toreta++; else o.own++;
+        resBy.set(r.customerId, o);
+      }
+      return (c) => {
+        if (impsOf(c).length) return 'トレタの顧客データ';
+        const o = resBy.get(c.id);
+        if (c.src === 'toreta-res' || (o && o.toreta && !o.own)) return '予約の取り込みで登録';
+        return 'この台帳で登録';
+      };
+    }
     _notSame(a, b) { return (a.notSame || []).includes(b.id) || (b.notSame || []).includes(a.id); }
     similarCustomers(id) {
       const c = this.db.customers.find((x) => x.id === id);
       if (!c) return [];
       const mine = this._dupKeys(c).map((k) => k.join(':'));
+      const origin = this._origins();
       const out = [];
       for (const o of this.db.customers) {
         if (o.id === id || this._notSame(c, o)) continue;
         const hit = this._dupKeys(o).map((k) => k.join(':')).filter((k) => mine.includes(k));
         if (!hit.length) continue;
-        out.push({ ...this._brief(o), why: hit.some((k) => k.startsWith('phone')) && hit.some((k) => k.startsWith('name')) ? 'お名前と携帯番号が同じ' : hit.some((k) => k.startsWith('phone')) ? '携帯番号が同じ' : 'お名前が同じ' });
+        out.push({ ...this._brief(o), origin: origin(o), why: hit.some((k) => k.startsWith('phone')) && hit.some((k) => k.startsWith('name')) ? 'お名前と携帯番号が同じ' : hit.some((k) => k.startsWith('phone')) ? '携帯番号が同じ' : 'お名前が同じ' });
       }
       return out.slice(0, 20);
     }
@@ -829,7 +846,7 @@
         if (!by.has(k)) by.set(k, { kind, list: [] });
         by.get(k).list.push(c);
       }
-      const seen = new Set(), out = [];
+      const seen = new Set(), out = [], origin = this._origins();
       // 携帯番号が同じ組を先に出す（同じ方である見込みが高い）
       for (const kind of ['phone', 'name']) for (const g of by.values()) {
         if (g.kind !== kind || g.list.length < 2) continue;
@@ -840,7 +857,7 @@
         if (seen.has(key)) continue;
         seen.add(key);
         const both = kind === 'phone' && new Set(list.map((c) => normText(c.name || c.kana))).size === 1;
-        out.push({ why: both ? 'お名前と携帯番号が同じ' : kind === 'phone' ? '携帯番号が同じ' : 'お名前が同じ（別の方のこともあります）', customers: list.map((c) => this._brief(c)) });
+        out.push({ why: both ? 'お名前と携帯番号が同じ' : kind === 'phone' ? '携帯番号が同じ' : 'お名前が同じ（別の方のこともあります）', customers: list.map((c) => ({ ...this._brief(c), origin: origin(c) })) });
         if (out.length >= 300) break;
       }
       return { groups: out };
@@ -1128,7 +1145,7 @@
           else if (nm) same = byNameOnly.get(nm) || [];
           if (same.length >= 1) customerId = same[0].id;
           else if (nm || (ph && ph !== WALKIN)) {
-            try { const c = this._saveCustomer(cust, null); addIdx(c); customerId = c.id; } catch (e) { note(line + '：お客様を登録できませんでした（' + e.message + '）'); }
+            try { const c = this._saveCustomer(cust, null); c.src = 'toreta-res'; addIdx(c); customerId = c.id; } catch (e) { note(line + '：お客様を登録できませんでした（' + e.message + '）'); }
           }
         }
         const cur = v.toretaResId ? byRes.get(v.toretaResId) : null;

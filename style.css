@@ -365,3 +365,9 @@ hr.thin { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .hm-chip { font-size: 12px; padding: 4px 10px; border-radius: 12px; background: #fee2e2; border: 1px solid #fca5a5; color: #991b1b; }
 .mcal .cnt.off { color: #9ca3af; }
 .mcal .cnt.closed { color: #b91c1c; font-weight: 700; }
+
+/* 統合の候補：どこから来たお客様かの印 */
+.badge.org { font-size: 11px; padding: 1px 6px; border-radius: 3px; font-weight: 600; vertical-align: middle; }
+.badge.org-t { background: #dcfce7; color: #166534; }
+.badge.org-r { background: #fef3c7; color: #92400e; }
+.badge.org-l { background: #e0e7ff; color: #3730a3; }

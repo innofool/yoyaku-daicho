@@ -1245,11 +1245,15 @@
     toast('別の方として残しました');
     return true;
   }
-  const custLine = (c) => [c.kana && c.name ? c.kana : '', c.phone, c.phone2, '来店 ' + c.visits + '回', c.last ? '前回 ' + dShort(c.last) : '', c.imported ? 'トレタから取り込み' : ''].filter(Boolean).join('　');
+  const custLine = (c) => [c.kana && c.name ? c.kana : '', c.phone, c.phone2, '来店 ' + c.visits + '回', c.last ? '前回 ' + dShort(c.last) : '', c.next ? '次の予約 ' + dShort(c.next) : ''].filter(Boolean).join('　');
+  // どこから来たお客様か（統合の候補で見分ける印）
+  const ORIGIN_CLS = { 'トレタの顧客データ': 'org-t', '予約の取り込みで登録': 'org-r', 'この台帳で登録': 'org-l' };
+  const originBadge = (c) => (c.origin ? h('span', { class: 'badge org ' + (ORIGIN_CLS[c.origin] || ''), text: c.origin }) : null);
   async function renderDups() {
     const box = $('#c-form'); box.replaceChildren(h('p', { class: 'muted', text: '探しています…' }));
     const r = await api('GET', '/customers/duplicates');
-    box.replaceChildren(h('p', { class: 'hint', style: 'max-width:760px', text: '同じお客様が2人以上に分かれていそうな組です。「残す」方を1人選び、まとめる方に印を付けて「残す方に統合する」を押します。別の方なら「別の方として残す」を押すと、次からは出ません。' }));
+    box.replaceChildren(h('p', { class: 'hint', style: 'max-width:760px', text: '印の見方：「トレタの顧客データ」＝トレタの顧客のファイルから取り込んだ方（来店回数を持っています）。「予約の取り込みで登録」＝トレタの予約を取り込んだ時に、顧客IDや電話番号でつなげる方が見つからず新しく登録した方（来店0回のことが多いです）。「この台帳で登録」＝この台帳で予約・登録した方。' }),
+      h('p', { class: 'hint', style: 'max-width:760px', text: '同じお客様が2人以上に分かれていそうな組です。「残す」方を1人選び、まとめる方に印を付けて「残す方に統合する」を押します。別の方なら「別の方として残す」を押すと、次からは出ません。' }));
     if (!r.groups.length) { box.append(h('p', { text: '統合の候補はありません。' })); return; }
     box.append(h('p', { text: '候補 ' + r.groups.length + '組' }));
     r.groups.forEach((g, gi) => {
@@ -1261,7 +1265,7 @@
         const cb = h('input', { type: 'checkbox', checked: c.id !== keepId, disabled: c.id === keepId });
         checks.set(c.id, cb);
         return h('tr', null, h('td', { style: 'white-space:nowrap' }, h('label', { class: 'chk' }, radio, '残す')), h('td', { style: 'white-space:nowrap' }, h('label', { class: 'chk' }, cb, 'まとめる')),
-          h('td', null, h('b', { class: 'link', text: custLabel(c), onclick: () => { S.cEdit = c.id; renderCustomers().catch(fail); } }), h('div', { class: 'muted', text: custLine(c) })));
+          h('td', null, h('b', { class: 'link', text: custLabel(c), onclick: () => { S.cEdit = c.id; renderCustomers().catch(fail); } }), ' ', originBadge(c), h('div', { class: 'muted', text: custLine(c) })));
       });
       box.append(h('div', { class: 'card', style: 'max-width:760px;margin-top:12px' },
         h('h3', { text: g.why }),
@@ -1333,7 +1337,7 @@
         h('h3', { text: '同じお客様かもしれない方（' + similar.length + '人）' }),
         h('p', { class: 'hint', text: '同じ方なら「この方をこちらに統合」を押すと、予約の記録と来店回数をこちらにまとめます。' }),
         h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' }, h('tbody', null, similar.map((o) => h('tr', null,
-          h('td', null, h('b', { class: 'link', text: custLabel(o), onclick: () => { S.cEdit = o.id; renderCustomers().catch(fail); } }), h('div', { class: 'muted', text: o.why + '　' + custLine(o) })),
+          h('td', null, h('b', { class: 'link', text: custLabel(o), onclick: () => { S.cEdit = o.id; renderCustomers().catch(fail); } }), ' ', originBadge(o), h('div', { class: 'muted', text: o.why + '　' + custLine(o) })),
           h('td', { style: 'white-space:nowrap;text-align:right' },
             h('button', { type: 'button', text: '別の方', onclick: () => notSameFlow([c, o]).then((ok) => ok && renderCustomers()).catch(fail) }), ' ',
             h('button', { type: 'button', class: 'blue', text: 'この方をこちらに統合', onclick: () => mergeFlow(c, [o]).then((ok) => ok && renderCustomers()).catch(fail) })))))))));
