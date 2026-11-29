@@ -11,6 +11,7 @@
       if (v == null || v === false) continue;
       if (k === 'class') el.className = v;
       else if (k === 'text') el.textContent = v;
+      else if (k === 'value' && tag === 'textarea') el.textContent = v; // 複数行の欄は、属性では中身が出ない（出ないまま保存すると消えてしまう）
       else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
       else if (k === 'style') el.style.cssText = v; // 属性ではなくCSSOMで入れる（厳しいCSPのままで使える）
       else if (k in el && typeof v !== 'string') el[k] = v;
@@ -149,6 +150,9 @@
     else if (p === '/analytics' && method === 'GET') out = L.analytics(q.kind, q);
     else if (p === '/customers' && method === 'GET') out = L.listCustomers({ q: q.q, stale: q.stale === '1', hidden: q.hidden === '1', limit: q.limit, sort: q.sort, tag: q.tag, minVisits: q.minVisits });
     else if (p === '/customers' && method === 'POST') out = L.saveCustomer(b);
+    else if (p === '/customers/duplicates' && method === 'GET') out = L.duplicateGroups();
+    else if (p === '/customers/merge' && method === 'POST') out = L.mergeCustomers(b.keep, b.ids);
+    else if (p === '/customers/notsame' && method === 'POST') out = L.markNotSame(b.a, b.b);
     else if ((m = /^\/customers\/(c_[a-f0-9]{16})$/.exec(p))) {
       if (method === 'GET') out = L.getCustomer(m[1]);
       else if (method === 'PUT') out = L.saveCustomer(b, m[1]);
@@ -517,8 +521,10 @@
       const d = r.days[s], wd = parseDate(s).getDay();
       const cell = h('button', { class: 'day' + (wd === 0 ? ' sun' : wd === 6 ? ' sat' : '') + (s.slice(0, 7) !== S.homeYm ? ' other' : '') + (s === S.today ? ' today' : ''), onclick: () => { S.date = s; show('ledger'); } },
         h('span', { class: 'dn', text: +s.slice(8) }));
-      if (S.homeMode === 'count') {
-        cell.append(h('span', { class: 'cnt', text: '☀ ' + d.lunch.groups + '組 (' + d.lunch.guests + '名)' }), h('span', { class: 'cnt', text: '☾ ' + d.dinner.groups + '組 (' + d.dinner.guests + '名)' }));
+      if (d.closed && !d.lunch.groups && !d.dinner.groups) cell.append(h('span', { class: 'cnt closed', text: '休業日' }));
+      else if (S.homeMode === 'count') {
+        cell.append(h('span', { class: 'cnt' + (d.lunch.off ? ' off' : ''), text: '☀ ' + (d.lunch.off && !d.lunch.groups ? 'お休み' : d.lunch.groups + '組 (' + d.lunch.guests + '名)') }),
+          h('span', { class: 'cnt' + (d.dinner.off ? ' off' : ''), text: '☾ ' + (d.dinner.off && !d.dinner.groups ? 'お休み' : d.dinner.groups + '組 (' + d.dinner.guests + '名)') }));
       } else if (d.info) cell.append(h('span', { class: 'memo', text: d.info }));
       cal.append(cell);
     }
@@ -574,7 +580,9 @@
     $('#d-input').value = S.date;
     $$('#l-mode [data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === S.lmode));
     const info = $('#day-info');
-    info.replaceChildren(h('span', { class: 'ic', text: 'ⓘ' }), h('div', { class: 'txt' }, h('span', { class: 'ttl', text: '本日の情報' }), r.info || '情報はありません'),
+    const hoursNow = C.hoursText(S.boot.settings, S.date);
+    info.replaceChildren(h('span', { class: 'ic', text: 'ⓘ' }), h('div', { class: 'txt' }, h('span', { class: 'ttl', text: '本日の情報' }), r.info || '情報はありません',
+      h('div', { class: hoursNow === '休業日' ? 'red' : 'muted', style: 'margin-top:2px', text: '営業：' + hoursNow })),
       h('button', { class: 'link', text: '変更', onclick: editDayInfo }));
     renderDayViews();
   }
@@ -606,7 +614,8 @@
     const list = S.day.filter((r) => showCancel || ACTIVE.has(r.status));
     const [s, e] = hoursRange(list);
     const slot = slotW(), slots = (e - s) / 30, px = (m) => ((m - s) / 30) * slot;
-    const st = S.boot.settings, o0 = toMin(st.open), o1 = toMin(st.close);
+    const dayHours = C.hoursFor(S.boot.settings, S.date);
+    const isOpen = (tm) => dayHours.some((x) => tm >= toMin(x.open) && tm < toMin(x.close));
     const grid = $('#grid'); grid.replaceChildren();
     const head = h('div', { class: 'g-head' }, h('div', { class: 'g-corner', text: 'テーブル' }));
     for (let m = s; m < e; m += 60) head.append(h('div', { class: 'g-hour', text: toTime(m) }));
@@ -620,7 +629,7 @@
       const cells = h('div', { class: 'g-cells', style: 'width:' + slots * slot + 'px' });
       for (let i = 0; i < slots; i++) {
         const tm = s + i * 30;
-        cells.append(h('div', { class: 'g-cell' + (tm % 60 === 0 ? ' h' : '') + (tm >= o0 && tm < o1 ? ' open' : ''), 'data-tm': tm }));
+        cells.append(h('div', { class: 'g-cell' + (tm % 60 === 0 ? ' h' : '') + (isOpen(tm) ? ' open' : ''), 'data-tm': tm }));
       }
       if (!t.waiting && !picking) {
         cells.addEventListener('click', (ev) => {
@@ -764,8 +773,10 @@
   async function saveChecked(body, id, opts) {
     const st = S.boot.settings;
     const endM = toMin(body.time) + (body.stayMin || (body.endTime ? toMin(body.endTime) - toMin(body.time) : 0));
-    if (opts && opts.hoursCheck && (toMin(body.time) < toMin(st.open) || endM > toMin(st.close))) {
-      if (!(await ask('営業時間外です', 'ご予約が休業時間帯にかかっています。\nこのまま登録してよろしいですか？'))) return null;
+    const hs = C.hoursFor(st, body.date);
+    if (opts && opts.hoursCheck && !hs.some((x) => toMin(body.time) >= toMin(x.open) && endM <= toMin(x.close))) {
+      const msg = hs.length ? 'ご予約が営業時間（' + C.hoursText(st, body.date) + '）の外にかかっています。' : 'この日は休業日です。';
+      if (!(await ask(hs.length ? '営業時間外です' : '休業日です', msg + '\nこのまま登録してよろしいですか？'))) return null;
     }
     const url = id ? '/reservations/' + id : '/reservations';
     let r = await api(id ? 'PUT' : 'POST', url, body);
@@ -854,7 +865,7 @@
     const st = S.boot.settings;
     const start = p.time || (S.date === S.today ? toTime(Math.max(toMin(st.open), Math.ceil((new Date().getHours() * 60 + new Date().getMinutes()) / 15) * 15)) : '18:00');
     return {
-      date: p.date || S.date, start, end: toTime(Math.min(toMin(start) + st.defaultStayMin, 30 * 60 - 15)), timeLimit: false, resetMin: 0,
+      date: p.date || S.date, start, end: toTime(Math.min(toMin(start) + C.slotAt(st, p.date || S.date, start).stay, 30 * 60 - 15)), timeLimit: false, resetMin: C.slotAt(st, p.date || S.date, start).reset,
       adultsMin: '', adults: '', kidsMin: 0, kids: 0, tableIds: p.tableIds || [],
       phone: '', phone2: '', lastKana: '', firstKana: '', lastName: '', firstName: '', company: '',
       courses: [{ courseId: '', count: '' }], memo: '', tags: [], free: '', source: '電話', staff: '', customer: null, hits: [],
@@ -922,10 +933,17 @@
     const bind = (k, el, num) => { el.value = f[k] == null ? '' : f[k]; el.addEventListener('input', () => { f[k] = num ? (el.value === '' ? '' : +el.value) : el.value; }); return el; };
     const sel = (k, opts, onch) => { const el = h('select', null, opts.map(([v, t]) => h('option', { value: v, text: t }))); el.value = f[k]; el.addEventListener('change', () => { f[k] = el.value; if (onch) onch(); }); return el; };
     const reTime = () => { renderTime(); renderPanel(); };
-    const startSel = sel('start', timeOptions(f.start).map((t) => [t, t]), () => { if (toMin(f.end) <= toMin(f.start)) f.end = toTime(toMin(f.start) + S.boot.settings.defaultStayMin); reTime(); });
-    const endSel = sel('end', timeOptions(f.end).map((t) => [t, t]), reTime);
+    const startSel = sel('start', timeOptions(f.start).map((t) => [t, t]), () => {
+      const slot = C.slotAt(S.boot.settings, f.date, f.start);
+      // 新しい予約は、ランチ・ディナーの滞在時間とリセットタイムに合わせる（手で変えた後は変えない）
+      if (!P.r && !f.endTouched) f.end = toTime(Math.min(toMin(f.start) + slot.stay, 30 * 60 - 15));
+      else if (toMin(f.end) <= toMin(f.start)) f.end = toTime(Math.min(toMin(f.start) + slot.stay, 30 * 60 - 15));
+      if (!P.r && !f.resetTouched) f.resetMin = slot.reset;
+      reTime();
+    });
+    const endSel = sel('end', timeOptions(f.end).map((t) => [t, t]), () => { f.endTouched = true; reTime(); });
     const tl = h('input', { type: 'checkbox', checked: f.timeLimit, onchange: (e) => { f.timeLimit = e.target.checked; } });
-    const reset = sel('resetMin', [0, 15, 30, 45, 60].map((m) => [m, m + '分']), reTime);
+    const reset = sel('resetMin', [...new Set([0, 5, 10, 15, 20, 30, 45, 60, +f.resetMin || 0])].sort((a, b) => a - b).map((m) => [m, m + '分']), () => { f.resetTouched = true; reTime(); });
     reset.value = String(f.resetMin);
     // 人数を変えた時は、入力欄全体を作り直さない（作り直すと、次に押した欄のキーボードが閉じてしまう）
     const numEls = {};
@@ -1192,9 +1210,10 @@
   }));
   async function renderCustomers() {
     $$('#c-tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === S.cTab && !S.cEdit));
-    const formMode = S.cTab === 'new' || S.cEdit;
+    const formMode = S.cTab === 'new' || S.cTab === 'dups' || S.cEdit;
     $('#c-listbox').hidden = !!formMode; $('#c-form').hidden = !formMode;
-    $('#c-vt').textContent = S.cEdit ? '顧客の詳細' : S.cTab === 'new' ? '新規顧客' : '顧客台帳';
+    $('#c-vt').textContent = S.cEdit ? '顧客の詳細' : S.cTab === 'new' ? '新規顧客' : S.cTab === 'dups' ? '統合の候補' : '顧客台帳';
+    if (S.cTab === 'dups' && !S.cEdit) return renderDups();
     if (formMode) return renderCustForm(S.cEdit);
     $$('#c-sort button').forEach((b) => b.classList.toggle('on', S.cSort.startsWith(b.dataset.sort)));
     const r = await api('GET', '/customers?' + qs({ limit: 1000, q: $('#c-q').value, sort: S.cSort, hidden: S.cTab === 'hidden' ? 1 : '' }));
@@ -1208,10 +1227,59 @@
     if (!r.customers.length) tb.append(h('tr', null, h('td', { colspan: 3, class: 'muted', text: S.cTab === 'hidden' ? '非表示のお客様はいません' : r.all ? '見つかりません' : 'お客様はまだいません。予約を入れると自動で登録されます。' })));
     t.append(tb);
   }
+  // ---------- お客様の統合 ----------
+  const custLabel = (c) => (c.name || c.kana || c.phone || 'お名前なし') + '（No.' + c.no + '）';
+  async function mergeFlow(keep, others) {
+    const msg = custLabel(keep) + ' に、\n' + others.map((o) => '・' + custLabel(o) + '　来店 ' + o.visits + '回').join('\n')
+      + '\nをまとめます。\n\n予約の記録と来店回数は引き継ぎます。お名前・電話・メモなどは、残す方の空いている欄に入れ、メモは書き足します。'
+      + 'まとめた方の登録はなくなります。\nまとめる前の台帳は、念のため自動の控えに預け直します。';
+    if (!(await ask('お客様を統合します', msg, { ok: '統合する' }))) return false;
+    if (acct) { try { await acct.autoBackup(L.db, true); } catch (e) { /* つながっていない時は、この端末の今日の控えが残る */ } }
+    const r = await api('POST', '/customers/merge', { keep: keep.id, ids: others.map((o) => o.id) });
+    toast('統合しました（予約 ' + r.moved + '件を引き継ぎ）');
+    return true;
+  }
+  async function notSameFlow(list) {
+    if (!(await ask('別のお客様として残します', list.map((c) => '・' + custLabel(c)).join('\n') + '\nは別の方として、今後は統合の候補に出しません。', { ok: '別の方として残す' }))) return false;
+    for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) await api('POST', '/customers/notsame', { a: list[i].id, b: list[j].id });
+    toast('別の方として残しました');
+    return true;
+  }
+  const custLine = (c) => [c.kana && c.name ? c.kana : '', c.phone, c.phone2, '来店 ' + c.visits + '回', c.last ? '前回 ' + dShort(c.last) : '', c.imported ? 'トレタから取り込み' : ''].filter(Boolean).join('　');
+  async function renderDups() {
+    const box = $('#c-form'); box.replaceChildren(h('p', { class: 'muted', text: '探しています…' }));
+    const r = await api('GET', '/customers/duplicates');
+    box.replaceChildren(h('p', { class: 'hint', style: 'max-width:760px', text: '同じお客様が2人以上に分かれていそうな組です。「残す」方を1人選び、まとめる方に印を付けて「残す方に統合する」を押します。別の方なら「別の方として残す」を押すと、次からは出ません。' }));
+    if (!r.groups.length) { box.append(h('p', { text: '統合の候補はありません。' })); return; }
+    box.append(h('p', { text: '候補 ' + r.groups.length + '組' }));
+    r.groups.forEach((g, gi) => {
+      const best = g.customers.slice().sort((a, b) => b.visits - a.visits || a.no - b.no)[0];
+      let keepId = best.id;
+      const checks = new Map();
+      const rows = g.customers.map((c) => {
+        const radio = h('input', { type: 'radio', name: 'keep' + gi, checked: c.id === keepId, onchange: () => { keepId = c.id; for (const [id, cb] of checks) { cb.disabled = id === keepId; cb.checked = id !== keepId; } } });
+        const cb = h('input', { type: 'checkbox', checked: c.id !== keepId, disabled: c.id === keepId });
+        checks.set(c.id, cb);
+        return h('tr', null, h('td', { style: 'white-space:nowrap' }, h('label', { class: 'chk' }, radio, '残す')), h('td', { style: 'white-space:nowrap' }, h('label', { class: 'chk' }, cb, 'まとめる')),
+          h('td', null, h('b', { class: 'link', text: custLabel(c), onclick: () => { S.cEdit = c.id; renderCustomers().catch(fail); } }), h('div', { class: 'muted', text: custLine(c) })));
+      });
+      box.append(h('div', { class: 'card', style: 'max-width:760px;margin-top:12px' },
+        h('h3', { text: g.why }),
+        h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' }, h('tbody', null, rows))),
+        h('div', { class: 'actions' },
+          h('button', { type: 'button', text: '別の方として残す', onclick: () => notSameFlow(g.customers).then((ok) => ok && renderDups()).catch(fail) }),
+          h('span', { class: 'sep' }),
+          h('button', { type: 'button', class: 'blue', text: '残す方に統合する', onclick: () => {
+            const keep = g.customers.find((c) => c.id === keepId), others = g.customers.filter((c) => c.id !== keepId && checks.get(c.id).checked);
+            if (!others.length) { fail(new Error('まとめる方に印を付けてください')); return; }
+            mergeFlow(keep, others).then((ok) => ok && renderDups()).catch(fail);
+          } }))));
+    });
+  }
   async function renderCustForm(id) {
     const box = $('#c-form'); box.replaceChildren();
-    let c = null, history = [], imported = null;
-    if (id) { const r = await api('GET', '/customers/' + id); c = r.customer; history = r.history; imported = r.imported; }
+    let c = null, history = [], imported = null, similar = [];
+    if (id) { const r = await api('GET', '/customers/' + id); c = r.customer; history = r.history; imported = r.imported; similar = r.similar || []; }
     const v = (k) => (c ? c[k] || '' : '');
     const inp = (k, ph, type) => h('input', { name: k, value: v(k), placeholder: ph || '', type: type || 'text' });
     let attrs = c ? [...c.tags] : [];
@@ -1260,6 +1328,16 @@
         toast(c ? '保存しました' : '登録しました'); S.cEdit = r.customer.id; S.cTab = r.customer.hidden ? 'hidden' : 'list'; renderCustomers().catch(fail);
       } catch (err) { $('#cf-err').textContent = err.message; }
     });
+    if (c && similar.length) {
+      box.append(h('div', { class: 'card', style: 'max-width:760px;margin-bottom:12px;border-color:#f59e0b' },
+        h('h3', { text: '同じお客様かもしれない方（' + similar.length + '人）' }),
+        h('p', { class: 'hint', text: '同じ方なら「この方をこちらに統合」を押すと、予約の記録と来店回数をこちらにまとめます。' }),
+        h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' }, h('tbody', null, similar.map((o) => h('tr', null,
+          h('td', null, h('b', { class: 'link', text: custLabel(o), onclick: () => { S.cEdit = o.id; renderCustomers().catch(fail); } }), h('div', { class: 'muted', text: o.why + '　' + custLine(o) })),
+          h('td', { style: 'white-space:nowrap;text-align:right' },
+            h('button', { type: 'button', text: '別の方', onclick: () => notSameFlow([c, o]).then((ok) => ok && renderCustomers()).catch(fail) }), ' ',
+            h('button', { type: 'button', class: 'blue', text: 'この方をこちらに統合', onclick: () => mergeFlow(c, [o]).then((ok) => ok && renderCustomers()).catch(fail) })))))))));
+    }
     box.append(form);
     if (c) {
       box.append(h('div', { class: 'card', style: 'max-width:760px;margin-top:12px' }, h('h3', { text: '来店の履歴（来店 ' + c.visits + '回・予約取消 ' + c.cancels + '回・No Show ' + c.noshows + '回）' }),
@@ -1615,6 +1693,62 @@
   }
 
   // ---------- 設定 ----------
+  // 営業時間：トレタの「基本情報 - 営業時間」と同じ並び（滞在時間・リセットタイム・通常営業・曜日ごと）＋休業日
+  const minText = (m) => (m >= 60 ? Math.floor(m / 60) + '時間' + (m % 60 ? m % 60 + '分' : '') : m + '分');
+  function hoursPanel(st, save) {
+    const H = JSON.parse(JSON.stringify(st.hours || C.defaultHours(st)));
+    H.week = H.week || {}; H.closedDates = H.closedDates || [];
+    const SL = [['lunch', 'ランチ'], ['dinner', 'ディナー']];
+    const WK = [['1', '月曜日'], ['2', '火曜日'], ['3', '水曜日'], ['4', '木曜日'], ['5', '金曜日'], ['6', '土曜日'], ['0', '日曜日']];
+    const timeIn = (v, on) => { const el = h('input', { type: 'time', value: v || '', step: 900, class: 'hm-time' }); el.addEventListener('input', () => on(el.value)); return el; };
+    const minSel = (v, list, on) => {
+      const all = [...new Set([...list, v])].sort((a, b) => a - b);
+      const el = h('select', null, all.map((m) => h('option', { value: m, text: m === 0 ? 'なし' : minText(m) })));
+      el.value = String(v); el.addEventListener('change', () => on(+el.value)); return el;
+    };
+    const STAY = [15, 30, 45, 60, 75, 90, 105, 120, 150, 180, 210, 240, 300, 360], RESET = [0, 5, 10, 15, 20, 30, 45, 60];
+    const pair = (k, label, kid) => h('div', { class: 'hm-cell' }, h('span', { class: 'hm-l', text: label + '：' }), kid);
+    const line = (title, hint, kids) => h('div', { class: 'hm-row' }, h('div', { class: 'hm-t' }, h('b', { text: title }), hint ? h('div', { class: 'hint', text: hint }) : null), h('div', { class: 'hm-v' }, kids));
+    const body = h('div');
+    const draw = () => {
+      const normal = (k) => {
+        const v = H[k];
+        const on = h('input', { type: 'checkbox', checked: !!v.on, onchange: (e) => { v.on = e.target.checked; draw(); } });
+        return h('div', { class: 'hm-cell' }, h('span', { class: 'hm-l', text: (k === 'lunch' ? 'ランチ' : 'ディナー') + '：' }),
+          h('label', { class: 'chk' }, on, '営業する'), v.on ? h('span', null, timeIn(v.open, (x) => { v.open = x; }), '〜', timeIn(v.close, (x) => { v.close = x; })) : h('span', { class: 'muted', text: 'お休み' }));
+      };
+      const wdCell = (wd, k) => {
+        const w = H.week[wd] || (H.week[wd] = {});
+        const m = w[k] || { mode: 'normal' };
+        const label = k === 'lunch' ? 'ランチ' : 'ディナー';
+        if (!H[k].on) return pair(k, label, h('span', { class: 'muted', text: 'お休み' }));
+        const sel = h('select', null, [['normal', '通常営業'], ['off', 'お休み'], ['custom', '時間を変える']].map(([v, t]) => h('option', { value: v, text: t })));
+        sel.value = m.mode;
+        sel.addEventListener('change', () => {
+          if (sel.value === 'normal') delete w[k];
+          else if (sel.value === 'off') w[k] = { mode: 'off' };
+          else w[k] = { mode: 'custom', open: H[k].open, close: H[k].close };
+          draw();
+        });
+        return pair(k, label, h('span', null, sel, m.mode === 'custom' ? h('span', null, ' ', timeIn(m.open, (x) => { m.open = x; }), '〜', timeIn(m.close, (x) => { m.close = x; })) : null));
+      };
+      const dateIn = h('input', { type: 'date' });
+      const closed = H.closedDates.slice().sort();
+      body.replaceChildren(
+        line('滞在時間', '1予約あたりのお客様の滞在時間。新しい予約の終わりの時刻に使います', SL.map(([k, l]) => pair(k, l, minSel(H[k].stay, STAY, (x) => { H[k].stay = x; })))),
+        line('リセットタイム', '1予約あたりの片付け・準備の時間。新しい予約に入ります', SL.map(([k, l]) => pair(k, l, minSel(H[k].reset || 0, RESET, (x) => { H[k].reset = x; })))),
+        line('通常営業', '営業時間をランチ／ディナーごとに決めます。曜日ごとにも変えられます', SL.map(([k]) => normal(k))),
+        ...WK.map(([wd, name]) => line(name, null, SL.map(([k]) => wdCell(wd, k)))),
+        line('休業日', '年末年始・臨時休業などの日。その日は全部お休みになります', [
+          h('div', { class: 'hm-chips' }, closed.length ? closed.map((d) => h('button', { type: 'button', class: 'hm-chip', text: d.replace(/-/g, '/') + '（' + WD[parseDate(d).getDay()] + '） ×', title: '外す', onclick: () => { H.closedDates = H.closedDates.filter((x) => x !== d); draw(); } })) : h('span', { class: 'muted', text: 'ありません' })),
+          h('div', { class: 'hm-cell' }, dateIn, h('button', { type: 'button', text: '休業日を足す', onclick: () => { if (dateIn.value && !H.closedDates.includes(dateIn.value)) { H.closedDates.push(dateIn.value); draw(); } } }))]));
+    };
+    draw();
+    return h('div', { class: 'panel-box' }, h('h3', { text: '営業時間' }),
+      h('p', { class: 'hint', text: 'ここで決めた時間の外の予約や、お休みの日の予約には「営業時間外」「休業日」の印が付きます。滞在時間とリセットタイムは、新しい予約を入れる時の初めの値になります（予約ごとに変えられます）。' }),
+      body,
+      h('div', { class: 'actions' }, h('span', { class: 'sep' }), h('button', { class: 'primary', type: 'button', text: '営業時間を保存', onclick: () => save({ hours: H }, '営業時間を保存しました') })));
+  }
   async function renderSettings() {
     S.boot = await api('GET', '/bootstrap');
     const st = S.boot.settings, box = $('#set-body'); box.replaceChildren();
@@ -1623,16 +1757,18 @@
     const save = async (body, msg) => { try { S.boot = await api('PUT', '/settings', body); $('#store-name').textContent = S.boot.settings.storeName || 'OMOTENASI予約'; toast(msg || '保存しました'); renderSettings().catch(fail); } catch (err) { fail(err); } };
 
     const sform = h('form', { class: 'panel-box' }, h('h3', { text: 'お店' }),
-      h('div', { class: 'row' }, lab('お店の名前（画面の左上に出ます）', inp('storeName', st.storeName)), lab('開店', inp('open', st.open, 'time')), lab('閉店', inp('close', st.close, 'time')), lab('昼と夜の境目', inp('lunchEnd', st.lunchEnd, 'time'))),
-      h('div', { class: 'row' }, lab('ふつうの滞在時間（分）', inp('defaultStayMin', st.defaultStayMin, 'number', { min: 15, max: 720, step: 15 })),
+      h('div', { class: 'row' }, lab('お店の名前（画面の左上に出ます）', inp('storeName', st.storeName))),
+      h('div', { class: 'row' },
         lab('操作がない時に自動でロック（分）', inp('autoLockMin', st.autoLockMin, 'number', { min: 1, max: 1440 })),
         lab('お客様情報の保管年数（最後の予約から）', inp('retentionYears', st.retentionYears, 'number', { min: 1, max: 20 }))),
       h('div', { class: 'actions' }, h('span', { class: 'sep' }), h('button', { class: 'primary', text: '保存' })));
     sform.addEventListener('submit', (e) => {
       e.preventDefault(); const f = sform.elements, s = {};
-      ['storeName', 'open', 'close', 'lunchEnd'].forEach((k) => { s[k] = f[k].value; }); ['defaultStayMin', 'autoLockMin', 'retentionYears'].forEach((k) => { s[k] = +f[k].value; });
+      s.storeName = f.storeName.value; ['autoLockMin', 'retentionYears'].forEach((k) => { s[k] = +f[k].value; });
       save({ settings: s });
     });
+
+    const hPanel = hoursPanel(st, save);
 
     const tRows = h('tbody');
     const addTRow = (t) => tRows.append(h('tr', { 'data-id': t.id || '' },
@@ -1685,7 +1821,7 @@
     const freeBox = h('div', { class: 'panel-box' }, h('h3', { text: '自由設定欄' }), h('p', { class: 'hint', text: '予約ごとに選べる項目を、お店で自由に決められます（例：「来店のきっかけ」→ 紹介／チラシ／Instagram）。選択肢を空にすると、予約の入力欄に出ません。' }),
       h('div', { class: 'row' }, h('label', null, '項目の名前', fLabel), h('label', null, '選択肢（1行に1つ）', fOpts)),
       h('div', { class: 'actions' }, h('span', { class: 'sep' }), h('button', { class: 'primary', type: 'button', text: '保存', onclick: () => save({ free: { label: fLabel.value, options: fOpts.value.split('\n').map((x) => x.trim()).filter(Boolean) } }) })));
-    box.append(sform, tPanel, kPanel,
+    box.append(sform, hPanel, tPanel, kPanel,
       listBox('担当者', 'staff', '予約を確定する時に選ぶスタッフの名前', S.boot.staff, 30),
       listBox('予約タグ', 'resTags', '予約に付ける印（例：ケーキ用意、お誕生日）', S.boot.resTags, 20),
       listBox('お客様属性', 'custAttrs', 'お客様に付ける印（例：VIP、要注意、常連さま）', S.boot.custAttrs, 20), freeBox);

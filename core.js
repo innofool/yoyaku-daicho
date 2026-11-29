@@ -171,6 +171,85 @@
     });
     return [...seen.values()].sort((a, b) => (a.d + a.t).localeCompare(b.d + b.t));
   }
+  // トレタから取り込んだ記録。統合したお客様は、トレタの顧客ごとの記録を並べて持つ（c.imps）
+  function impsOf(c) { return c.imps || (c.imp ? [c.imp] : []); }
+  function setImps(c, list) {
+    if (list.length > 1) { c.imps = list; delete c.imp; } else if (list.length === 1) { c.imp = list[0]; delete c.imps; } else { delete c.imp; delete c.imps; }
+  }
+  // 画面に出すため、いくつかの取り込みの記録を1つにまとめる
+  function combineImps(list) {
+    if (!list.length) return null;
+    if (list.length === 1) return list[0];
+    const hist = new Map(), shops = new Map();
+    for (const im of list) {
+      const hs = im.hist || (im.dates || []).map((d) => ({ d, t: '' }));
+      for (const e of hs) {
+        const shop = e.s || (im.hist ? im.shop : '') || '';
+        const k = e.d + ' ' + e.t;
+        if (!hist.has(k) || (hist.get(k).x && !e.x)) hist.set(k, { d: e.d, t: e.t, s: shop, x: e.x || '' });
+      }
+    }
+    for (const e of hist.values()) if (e.s) shops.set(e.s, (shops.get(e.s) || 0) + 1);
+    const top = [...shops.entries()].sort((a, b) => b[1] - a[1])[0];
+    const shop = top ? top[0] : '';
+    const sum = (k) => list.reduce((n, im) => n + (im[k] || 0), 0);
+    const maxOf = (k) => list.map((im) => im[k] || '').sort().pop();
+    const regs = list.map((im) => im.registeredAt).filter(Boolean).sort();
+    return {
+      src: 'toreta', id: list.map((im) => im.id).filter(Boolean).join('・'),
+      visits: sum('visits'), cancels: sum('cancels'), noshows: sum('noshows'), tv: list.every((im) => im.tv == null) ? null : sum('tv'), shop,
+      hist: [...hist.values()].sort((a, b) => (a.d + a.t).localeCompare(b.d + b.t)).map((e) => { const o = { d: e.d, t: e.t }; if (e.s && e.s !== shop) o.s = e.s; if (e.x) o.x = e.x; return o; }),
+      dates: [...new Set(list.flatMap((im) => im.dates || []))].sort(), raw: list.map((im) => im.raw).filter(Boolean).join('\n'),
+      registeredAt: regs[0] || '', at: maxOf('at'), day: maxOf('day'), parts: list.length,
+    };
+  }
+
+  // ---------- 営業時間（ランチ・ディナー・曜日ごと・休業日） ----------
+  // 本人が見せてくれたトレタの「基本情報 - 営業時間」に合わせる（2026-11-29）：
+  // 滞在時間・リセットタイム・通常営業の時間はランチ／ディナーごと。曜日ごとに「通常営業・お休み・時間を変える」。休業日は日付で決める
+  const SLOTS = [['lunch', 'ランチ'], ['dinner', 'ディナー']];
+  const WEEK_KEYS = ['1', '2', '3', '4', '5', '6', '0']; // 月〜日（0は日曜日）
+  function defaultHours(st) {
+    st = st || {};
+    const le = isTime(st.lunchEnd) ? st.lunchEnd : '17:00';
+    const open = isTime(st.open) ? st.open : '11:00', close = isTime(st.close) ? st.close : '23:00';
+    const lunchClose = toMin(le) < toMin('15:00') ? le : '15:00';
+    return {
+      lunch: { on: toMin(open) < toMin(lunchClose), open, close: lunchClose, stay: 60, reset: 0 },
+      dinner: { on: toMin(le) < toMin(close), open: le, close, stay: st.defaultStayMin || 120, reset: 0 },
+      week: {}, closedDates: [],
+    };
+  }
+  function weekday(date) { return String(new Date(date + 'T00:00:00Z').getUTCDay()); }
+  // その日の営業の枠（ランチ・ディナー）。休業日・お休みの枠は入らない
+  function hoursFor(st, date) {
+    const H = (st && st.hours) || defaultHours(st);
+    if ((H.closedDates || []).includes(date)) return [];
+    const w = (H.week || {})[weekday(date)] || {};
+    const out = [];
+    for (const [k, label] of SLOTS) {
+      const base = H[k];
+      if (!base || !base.on) continue;
+      const m = w[k] || { mode: 'normal' };
+      if (m.mode === 'off') continue;
+      const custom = m.mode === 'custom' && isTime(m.open) && isTime(m.close);
+      out.push({ key: k, label, open: custom ? m.open : base.open, close: custom ? m.close : base.close, stay: base.stay, reset: base.reset || 0 });
+    }
+    return out;
+  }
+  // 予約の時刻がランチ・ディナーのどちらか（滞在時間・リセットタイムの初めの値に使う）
+  function slotAt(st, date, time) {
+    const H = (st && st.hours) || defaultHours(st);
+    const t = toMin(time);
+    const today = hoursFor(st, date).find((x) => t >= toMin(x.open) && t < toMin(x.close));
+    const key = today ? today.key : (H.dinner && H.dinner.on && t >= toMin(H.dinner.open)) || !(H.lunch && H.lunch.on) ? 'dinner' : 'lunch';
+    const base = H[key] || {};
+    return { key, label: key === 'lunch' ? 'ランチ' : 'ディナー', stay: base.stay || st.defaultStayMin || 120, reset: base.reset || 0 };
+  }
+  function hoursText(st, date) {
+    const hs = hoursFor(st, date);
+    return hs.length ? hs.map((x) => x.label + ' ' + x.open + '〜' + x.close).join('・') : '休業日';
+  }
 
   function emptyDb() {
     return {
@@ -211,6 +290,7 @@
       if (!Array.isArray(d.custAttrs)) d.custAttrs = DEFAULT_CUST_ATTRS.slice();
       if (!d.free) d.free = { label: '自由設定欄', options: [] };
       if (!d.dayInfo) d.dayInfo = {};
+      if (d.settings && !d.settings.hours) d.settings.hours = defaultHours(d.settings);
       for (const t of d.tables) { if (t.min == null) t.min = 1; if (t.smoke == null) t.smoke = ''; }
       if (d.seq.reservation == null) {
         d.seq.reservation = 0;
@@ -246,6 +326,46 @@
     log(limit) { return this.db.log.slice(-(limit || 200)).reverse(); }
 
     // ---------- 設定 ----------
+    // 営業時間の設定を確かめて形をそろえる。あわせて、前からある開店・閉店・昼と夜の境目・ふつうの滞在時間もそろえる
+    _hoursIn(x) {
+      const H = { week: {}, closedDates: [] };
+      for (const [k, label] of SLOTS) {
+        const v = x[k] || {};
+        const on = !!v.on, open = str(v.open, 5), close = str(v.close, 5);
+        if (!isTime(open) || !isTime(close)) throw bad(label + 'の営業時間が正しくありません');
+        if (on && toMin(close) <= toMin(open)) throw bad(label + 'の終わりの時刻は、始まりより後にしてください');
+        H[k] = { on, open, close, stay: int(v.stay, 15, 720, label + 'の滞在時間'), reset: int(v.reset || 0, 0, 180, label + 'のリセットタイム') };
+      }
+      if (!H.lunch.on && !H.dinner.on) throw bad('ランチかディナーのどちらかは営業にしてください');
+      for (const wd of WEEK_KEYS) {
+        const w = (x.week || {})[wd];
+        if (!w) continue;
+        const o = {};
+        for (const [k, label] of SLOTS) {
+          const m = w[k] || {};
+          const mode = ['normal', 'off', 'custom'].includes(m.mode) ? m.mode : 'normal';
+          if (mode === 'custom') {
+            const open = str(m.open, 5), close = str(m.close, 5);
+            if (!isTime(open) || !isTime(close) || toMin(close) <= toMin(open)) throw bad('曜日ごとの' + label + 'の時間が正しくありません');
+            o[k] = { mode, open, close };
+          } else if (mode === 'off') o[k] = { mode };
+        }
+        if (Object.keys(o).length) H.week[wd] = o;
+      }
+      const dates = Array.isArray(x.closedDates) ? x.closedDates : [];
+      if (dates.length > 400) throw bad('休業日が多すぎます');
+      H.closedDates = [...new Set(dates.map((v) => str(v, 10)))].filter(isDate).sort();
+      const on = SLOTS.map(([k]) => H[k]).filter((v) => v.on);
+      const opens = on.map((v) => v.open), closes = on.map((v) => v.close);
+      for (const w of Object.values(H.week)) for (const m of Object.values(w)) if (m.mode === 'custom') { opens.push(m.open); closes.push(m.close); }
+      return {
+        hours: H,
+        open: opens.sort((a, b) => toMin(a) - toMin(b))[0], close: closes.sort((a, b) => toMin(b) - toMin(a))[0],
+        lunchEnd: H.dinner.on ? H.dinner.open : H.lunch.close,
+        defaultStayMin: H.dinner.on ? H.dinner.stay : H.lunch.stay,
+      };
+    }
+
     bootstrap() {
       const d = this.db;
       return { settings: d.settings, tables: d.tables, courses: d.courses, sources: SOURCES, staff: d.staff, resTags: d.resTags, custAttrs: d.custAttrs, free: d.free, counts: { customers: d.customers.length, reservations: d.reservations.length } };
@@ -254,17 +374,19 @@
     updateSettings(input) {
       const d = this.db;
       if (input.settings) {
-        const s = input.settings;
-        const open = str(s.open, 5), close = str(s.close, 5), lunchEnd = str(s.lunchEnd, 5);
+        const s = input.settings, cur = d.settings;
+        const open = s.open != null ? str(s.open, 5) : cur.open, close = s.close != null ? str(s.close, 5) : cur.close, lunchEnd = s.lunchEnd != null ? str(s.lunchEnd, 5) : cur.lunchEnd;
         if (!isTime(open) || !isTime(close) || toMin(close) <= toMin(open)) throw bad('開店・閉店の時刻が正しくありません');
         if (!isTime(lunchEnd)) throw bad('昼と夜の境目の時刻が正しくありません');
         d.settings = {
           storeName: str(s.storeName, 60), open, close, lunchEnd,
-          defaultStayMin: int(s.defaultStayMin, 15, 720, '滞在時間'),
+          defaultStayMin: s.defaultStayMin != null ? int(s.defaultStayMin, 15, 720, '滞在時間') : cur.defaultStayMin,
           autoLockMin: int(s.autoLockMin, 1, 1440, '自動ロック'),
           retentionYears: int(s.retentionYears, 1, 20, '保管年数'),
+          hours: cur.hours,
         };
       }
+      if (input.hours) d.settings = { ...d.settings, ...this._hoursIn(input.hours) };
       if (input.tables) {
         if (!Array.isArray(input.tables) || input.tables.length > 300) throw bad('テーブルの設定が正しくありません');
         const seen = new Set();
@@ -326,9 +448,7 @@
         else if (r.status === 'booked' && (!s.next || r.date < s.next)) s.next = r.date;
       }
       // トレタから取り込んだ来店の記録を足す（取り込んだ時点までの回数と日付）
-      for (const c of this.db.customers) {
-        const im = c.imp;
-        if (!im) continue;
+      for (const c of this.db.customers) for (const im of impsOf(c)) {
         let s = m.get(c.id);
         if (!s) { s = { visits: 0, cancels: 0, noshows: 0, last: '', next: '', lastAny: '', first: '', dates: [] }; m.set(c.id, s); }
         s.visits += im.visits || 0; s.cancels += im.cancels || 0; s.noshows += im.noshows || 0;
@@ -356,7 +476,7 @@
       const s = this._custStats().get(c.id) || { visits: 0, cancels: 0, noshows: 0, last: '', next: '', first: '', recent: [] };
       const out = { id: c.id, no: c.no, name: c.name, kana: c.kana, lastName: c.lastName || '', firstName: c.firstName || '', lastKana: c.lastKana || '', firstKana: c.firstKana || '', phone: c.phone, hidden: !!c.hidden, tags: c.tags };
       for (const k of Object.keys(CUST_TEXT)) out[k] = c[k] || '';
-      return Object.assign(out, { visits: s.visits, cancels: s.cancels, noshows: s.noshows, last: s.last, next: s.next, first: s.first || '', firstBefore: !!s.firstBefore, recent: s.recent || [], imported: c.imp ? { visits: c.imp.visits || 0, at: c.imp.at || '' } : null });
+      return Object.assign(out, { visits: s.visits, cancels: s.cancels, noshows: s.noshows, last: s.last, next: s.next, first: s.first || '', firstBefore: !!s.firstBefore, recent: s.recent || [], imported: impsOf(c).length ? { visits: impsOf(c).reduce((n, im) => n + (im.visits || 0), 0), at: impsOf(c).map((im) => im.at || '').sort().pop() } : null });
     }
 
     _staleBefore() {
@@ -406,8 +526,8 @@
       if (!c) throw bad('お客様が見つかりません', 404);
       const history = this.db.reservations.filter((r) => r.customerId === id)
         .sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time)).map((r) => this._resOut(r, true));
-      const im = c.imp;
-      return { customer: this._brief(c), history, imported: im ? { visits: im.visits || 0, cancels: im.cancels || 0, noshows: im.noshows || 0, dates: im.dates || [], hist: im.hist || null, shop: im.shop || '', tv: im.tv == null ? null : im.tv, day: im.day || '', raw: im.raw || '', registeredAt: im.registeredAt || '', at: im.at || '', toretaId: im.id || '' } : null };
+      const im = combineImps(impsOf(c));
+      return { customer: this._brief(c), history, imported: im ? { visits: im.visits || 0, cancels: im.cancels || 0, noshows: im.noshows || 0, dates: im.dates || [], hist: im.hist || null, shop: im.shop || '', tv: im.tv == null ? null : im.tv, day: im.day || '', raw: im.raw || '', registeredAt: im.registeredAt || '', at: im.at || '', toretaId: im.id || '', parts: im.parts || 1 } : null, similar: this.similarCustomers(id) };
     }
 
     _custFields(input, cur) {
@@ -463,6 +583,109 @@
       return { ok: true };
     }
 
+    // ---------- お客様の統合（同じ方が2人以上に分かれている時に1人にまとめる） ----------
+    // 候補：携帯番号が同じ方、お名前が同じ方。「別の方」と決めた組は出さない
+    _dupKeys(c) {
+      const keys = [];
+      for (const p of [c.phone, c.phone2]) { const d = normPhone(p); if (d && d !== WALKIN && d.length >= 8) keys.push(['phone', d]); }
+      const nm = normText(c.name || ''), kn = normText(c.kana || '');
+      if (nm.length >= 2) keys.push(['name', nm]); else if (kn.length >= 2) keys.push(['name', kn]);
+      return keys;
+    }
+    _notSame(a, b) { return (a.notSame || []).includes(b.id) || (b.notSame || []).includes(a.id); }
+    similarCustomers(id) {
+      const c = this.db.customers.find((x) => x.id === id);
+      if (!c) return [];
+      const mine = this._dupKeys(c).map((k) => k.join(':'));
+      const out = [];
+      for (const o of this.db.customers) {
+        if (o.id === id || this._notSame(c, o)) continue;
+        const hit = this._dupKeys(o).map((k) => k.join(':')).filter((k) => mine.includes(k));
+        if (!hit.length) continue;
+        out.push({ ...this._brief(o), why: hit.some((k) => k.startsWith('phone')) && hit.some((k) => k.startsWith('name')) ? 'お名前と携帯番号が同じ' : hit.some((k) => k.startsWith('phone')) ? '携帯番号が同じ' : 'お名前が同じ' });
+      }
+      return out.slice(0, 20);
+    }
+    duplicateGroups() {
+      const by = new Map();
+      for (const c of this.db.customers) for (const [kind, v] of this._dupKeys(c)) {
+        const k = kind + ':' + v;
+        if (!by.has(k)) by.set(k, { kind, list: [] });
+        by.get(k).list.push(c);
+      }
+      const seen = new Set(), out = [];
+      // 携帯番号が同じ組を先に出す（同じ方である見込みが高い）
+      for (const kind of ['phone', 'name']) for (const g of by.values()) {
+        if (g.kind !== kind || g.list.length < 2) continue;
+        // 「別の方」と決めた相手しかいない方は外す
+        const list = g.list.filter((c) => g.list.some((o) => o !== c && !this._notSame(c, o)));
+        if (list.length < 2) continue;
+        const key = list.map((c) => c.id).sort().join(',');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const both = kind === 'phone' && new Set(list.map((c) => normText(c.name || c.kana))).size === 1;
+        out.push({ why: both ? 'お名前と携帯番号が同じ' : kind === 'phone' ? '携帯番号が同じ' : 'お名前が同じ（別の方のこともあります）', customers: list.map((c) => this._brief(c)) });
+        if (out.length >= 300) break;
+      }
+      return { groups: out };
+    }
+    // 「同じ方ではない」と決めた組。候補に出さない
+    markNotSame(id, otherId) {
+      const a = this.db.customers.find((x) => x.id === id), b = this.db.customers.find((x) => x.id === otherId);
+      if (!a || !b || a === b) throw bad('お客様が見つかりません', 404);
+      a.notSame = [...new Set([...(a.notSame || []), b.id])].slice(-100);
+      b.notSame = [...new Set([...(b.notSame || []), a.id])].slice(-100);
+      a.updatedAt = b.updatedAt = new Date().toISOString();
+      this._log('別のお客様として残す', 'No.' + a.no + '・No.' + b.no);
+      this.changed();
+      return { ok: true };
+    }
+    // keepId の方に、ids の方々をまとめる。予約の記録・来店回数・トレタの記録は引き継ぎ、
+    // お名前・電話・メモなどは、残す方が空の欄だけを埋める（メモは書き足す）。まとめた方の登録は消える
+    mergeCustomers(keepId, ids) {
+      const keep = this.db.customers.find((x) => x.id === keepId);
+      if (!keep) throw bad('残すお客様が見つかりません', 404);
+      ids = [...new Set(Array.isArray(ids) ? ids : [])].filter((x) => x !== keepId);
+      const others = ids.map((x) => this.db.customers.find((c) => c.id === x));
+      if (!others.length || others.some((x) => !x)) throw bad('まとめるお客様が見つかりません', 404);
+      const now = new Date().toISOString();
+      let moved = 0;
+      let imps = impsOf(keep);
+      for (const o of others) {
+        for (const r of this.db.reservations) if (r.customerId === o.id) { r.customerId = keep.id; r.updatedAt = now; moved++; }
+        if (!keep.lastName && !keep.firstName && (o.lastName || o.firstName)) Object.assign(keep, { lastName: o.lastName || '', firstName: o.firstName || '' });
+        if (!keep.lastKana && !keep.firstKana && (o.lastKana || o.firstKana)) Object.assign(keep, { lastKana: o.lastKana || '', firstKana: o.firstKana || '' });
+        // 携帯番号：残す方にない番号は、空いている欄に入れる
+        const have = () => [keep.phone, keep.phone2].map(normPhone).filter((d) => d && d !== WALKIN);
+        for (const p of [o.phone, o.phone2]) {
+          const d = normPhone(p);
+          if (!d || d === WALKIN || have().includes(d)) continue;
+          if (!have().length || !normPhone(keep.phone) || normPhone(keep.phone) === WALKIN) keep.phone = p; else if (!keep.phone2) keep.phone2 = p;
+        }
+        for (const [k, max] of Object.entries(CUST_TEXT)) {
+          if (k === 'phone2') continue;
+          const a = keep[k] || '', b = o[k] || '';
+          if (!b || a === b) continue;
+          if (!a) keep[k] = b;
+          else if (['memo', 'feature', 'likes', 'dislikes', 'related', 'allergy'].includes(k) && !a.includes(b)) keep[k] = str(a + (k === 'memo' ? '\n' : '・') + b, max);
+        }
+        keep.tags = [...new Set([...(keep.tags || []), ...(o.tags || [])])].slice(0, 20);
+        if (o.createdAt && (!keep.createdAt || o.createdAt < keep.createdAt)) keep.createdAt = o.createdAt;
+        keep.notSame = [...new Set([...(keep.notSame || []), ...(o.notSame || [])])].filter((x) => x !== keep.id && !ids.includes(x)).slice(-100);
+        for (const im of impsOf(o)) { imps = imps.filter((x) => !(x.id && x.id === im.id)); imps.push(im); }
+      }
+      setImps(keep, imps);
+      keep.name = [keep.lastName, keep.firstName].filter(Boolean).join(' ') || keep.name || '';
+      keep.kana = [keep.lastKana, keep.firstKana].filter(Boolean).join(' ') || keep.kana || '';
+      if (!keep.name) keep.name = keep.kana;
+      keep.updatedAt = now;
+      for (let i = this.db.customers.length - 1; i >= 0; i--) if (ids.includes(this.db.customers[i].id)) this.db.customers.splice(i, 1);
+      for (const c of this.db.customers) if (c.notSame) c.notSame = c.notSame.map((x) => (ids.includes(x) ? keep.id : x)).filter((x) => x !== c.id);
+      this._log('お客様を統合', 'No.' + keep.no + ' に ' + others.map((o) => 'No.' + o.no).join('・') + ' をまとめた（予約' + moved + '件）');
+      this.changed();
+      return { customer: this._brief(keep), moved, merged: others.length };
+    }
+
     // ---------- トレタなどの顧客CSVから取り込む ----------
     // rows：見出しを除いた行、map：列ごとの項目名（guessImportMap の形）。この端末の中だけで行う
     // 同じお客様（トレタの顧客ID、または同じ電話番号で名前が合う人）は1人にまとめる。CSVの空の欄で今の情報は消さない
@@ -474,7 +697,7 @@
       const note = (msg) => { if (res.problems.length < 50) res.problems.push(msg); };
       const byTid = new Map(), byPhone = new Map();
       const index = (c) => {
-        if (c.imp && c.imp.id) byTid.set(c.imp.id, c);
+        for (const im of impsOf(c)) if (im.id) byTid.set(im.id, c);
         for (const p of [c.phone, c.phone2]) { const d = normPhone(p); if (d && d !== WALKIN) { if (!byPhone.has(d)) byPhone.set(d, []); if (!byPhone.get(d).includes(c)) byPhone.get(d).push(c); } }
       };
       this.db.customers.forEach(index);
@@ -512,6 +735,12 @@
         }
         try {
           if (c) {
+            // すでに持っている電話番号は入れ直さない（統合した方の2つ目の番号が消えないように）
+            const mine = [c.phone, c.phone2].map(normPhone);
+            for (const k of ['phone', 'phone2']) if (input[k] && mine.includes(normPhone(input[k]))) delete input[k];
+            if (input.phone && normPhone(c.phone) && !c.phone2) input.phone2 = c.phone; // 新しい番号に変わった時は、前の番号を2つ目に残す
+            // 統合したお客様（トレタの顧客が2人以上）は、空いている欄だけを埋める
+            if (c.imps) for (const k of Object.keys(input)) if (c[k]) delete input[k];
             Object.assign(c, this._custFields({ ...input, tags: [...new Set([...c.tags, ...tags])] }, c), { updatedAt: now });
             res.updated++;
           } else {
@@ -527,8 +756,9 @@
         for (const e of hist) if (e.s) shops.set(e.s, (shops.get(e.s) || 0) + 1);
         const shop = [...shops.entries()].sort((a, b) => b[1] - a[1])[0];
         const mainShop = shop ? shop[0] : '';
-        c.imp = {
-          src: 'toreta', id: v.toretaId || (c.imp && c.imp.id) || '',
+        const impId = v.toretaId || (impsOf(c).length === 1 ? impsOf(c)[0].id : '') || '';
+        const newImp = {
+          src: 'toreta', id: impId,
           visits: Math.max(visited.length, num(v.visits) - future), tv: v.visits ? num(v.visits) : null,
           cancels: Math.max(num(v.cancels), hist.filter((e) => e.x === 'cancel').length), noshows: Math.max(num(v.noshows), hist.filter((e) => e.x === 'noshow').length),
           shop: mainShop,
@@ -537,6 +767,8 @@
           dates: visited.map((e) => e.d).slice(-300),
           raw: hist.length ? '' : (v.history || '').slice(0, 4000), registeredAt: datesIn(v.registeredAt)[0] || '', at: now, day: today,
         };
+        // 同じトレタの顧客の記録は入れ替え、別のトレタの顧客（統合した方・電話番号と名前が同じ方）の記録は並べて残す
+        setImps(c, [...impsOf(c).filter((im) => im.id && im.id !== impId), newImp]);
         index(c);
       });
       this._log('顧客をCSVから取り込み', '追加' + res.added + '・更新' + res.updated + '・飛ばした' + res.skipped);
@@ -551,7 +783,9 @@
     flags(r) {
       const d = this.db, st = d.settings, out = [];
       if (!ACTIVE.has(r.status)) return out;
-      if (toMin(r.time) < toMin(st.open) || toMin(r.time) + r.stayMin > toMin(st.close)) out.push('営業時間外');
+      const hs = hoursFor(st, r.date), t0 = toMin(r.time);
+      if (!hs.length) out.push('休業日');
+      else if (!hs.some((x) => t0 >= toMin(x.open) && t0 + r.stayMin <= toMin(x.close))) out.push('営業時間外');
       const ts = r.tableIds.map((t) => d.tables.find((x) => x.id === t)).filter(Boolean);
       if (!ts.length) out.push('席未定');
       else {
@@ -768,7 +1002,10 @@
       const lastDay = addDays(ymAdd(ym, 1) + '-01', -1);
       const end = addDays(lastDay, 6 - new Date(lastDay + 'T00:00:00').getDay());
       const le = toMin(this.db.settings.lunchEnd), days = {};
-      for (let s = start; s <= end; s = addDays(s, 1)) days[s] = { lunch: { groups: 0, guests: 0 }, dinner: { groups: 0, guests: 0 }, info: this.db.dayInfo[s] || '' };
+      for (let s = start; s <= end; s = addDays(s, 1)) {
+        const open = hoursFor(this.db.settings, s).map((x) => x.key);
+        days[s] = { lunch: { groups: 0, guests: 0, off: !open.includes('lunch') }, dinner: { groups: 0, guests: 0, off: !open.includes('dinner') }, info: this.db.dayInfo[s] || '', closed: !open.length };
+      }
       for (const r of this.db.reservations) {
         if (r.date < start || r.date > end || !ACTIVE.has(r.status)) continue;
         const x = days[r.date][toMin(r.time) < le ? 'lunch' : 'dinner'];
@@ -924,7 +1161,7 @@
     // 来店した予約が、そのお客様の何回目の来店か（トレタから取り込んだ回数のあとに数える）
     _visitOrder() {
       const per = new Map(), out = new Map();
-      for (const c of this.db.customers) if (c.imp && c.imp.visits) per.set(c.id, c.imp.visits);
+      for (const c of this.db.customers) { const n = impsOf(c).reduce((k, im) => k + (im.visits || 0), 0); if (n) per.set(c.id, n); }
       const list = this.db.reservations.filter((r) => r.customerId && VISITED.has(r.status))
         .sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
       for (const r of list) { const n = (per.get(r.customerId) || 0) + 1; per.set(r.customerId, n); out.set(r.id, n); }
@@ -968,7 +1205,7 @@
     }
   }
 
-  const api = { Ledger, emptyDb, SOURCES, STATUSES, normPhone, normText, localDate, toMin, toTime, isDate, addDays, ymAdd, monday, WALKIN, parseCsv, guessImportMap, IMPORT_FIELDS, datesIn, historyIn };
+  const api = { Ledger, emptyDb, SOURCES, STATUSES, normPhone, normText, localDate, toMin, toTime, isDate, addDays, ymAdd, monday, WALKIN, parseCsv, guessImportMap, IMPORT_FIELDS, datesIn, historyIn, defaultHours, hoursFor, slotAt, hoursText, weekday };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.YoyakuCore = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

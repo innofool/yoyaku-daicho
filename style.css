@@ -352,3 +352,16 @@ hr.thin { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .sync-state.busy { color: var(--blue); background: var(--blue-weak); }
 .sync-state.warn { color: #b45309; background: #fff7e6; }
 @media (max-width: 700px) { .sync-state { font-size: 11px; padding: 2px 6px; } }
+
+/* 営業時間の設定（トレタの「基本情報 - 営業時間」と同じ並び） */
+.hm-row { display: flex; gap: 12px; padding: 10px 0; border-top: 1px solid #e5e7eb; align-items: flex-start; flex-wrap: wrap; }
+.hm-t { flex: 0 0 9em; }
+.hm-t .hint { font-size: 11px; margin-top: 2px; }
+.hm-v { flex: 1 1 360px; display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; }
+.hm-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.hm-l { color: #6b7280; min-width: 4.5em; }
+.hm-time { width: 7.5em; }
+.hm-chips { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; }
+.hm-chip { font-size: 12px; padding: 4px 10px; border-radius: 12px; background: #fee2e2; border: 1px solid #fca5a5; color: #991b1b; }
+.mcal .cnt.off { color: #9ca3af; }
+.mcal .cnt.closed { color: #b91c1c; font-weight: 700; }
