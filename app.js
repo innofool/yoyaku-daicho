@@ -1620,11 +1620,14 @@
       title: 'トレタの予約データを取り込む', noun: '予約', fields: () => C.RES_IMPORT_FIELDS, guess: (hd) => C.guessResMap(hd),
       need: ['start'], needMsg: '「予約時間」の列を、「予約の日時」に当てはめてください',
       intro: 'トレタの管理画面で書き出した「予約」のExcel（.xlsx）かCSVのファイルを選んでください。先に「トレタの顧客データを取り込む」と、設定のテーブル（トレタと同じ名前）を済ませておくと、お客様とテーブルがそのままつながります。ファイルはこの端末の中だけで読み、外には送りません。取り込んだあと、CSVのファイルは消してください。',
-      rule: '今日から先の予約だけを取り込みます（過去の来店は、顧客データの来店回数に入っているため）。キャンセル・No Show・ご来店済みの予約は取り込みません。同じ予約ID（トレタ）は、もう一度取り込んでも1件のままです。テーブルは名前でつなぎ、合わない時はウェイティングに入れます。取り込む前の台帳は、念のため自動の控えに預け直します。',
-      run: (body, m) => L.importReservations(body, m),
+      rule: 'ファイルは何個でもまとめて選べます（1日ずつ・1か月ずつ書き出したものを一度に）。「過去の予約も取り込む」に印を付けると、過去の予約を来店・キャンセルの記録として入れます（トレタから取り込んだお客様の来店回数は二重に数えません）。印がない時は今日から先の予約だけを入れ、キャンセル・No Show・ご来店済みは入れません。同じ予約ID（トレタ）は、もう一度取り込んでも1件のままです。テーブルは名前でつなぎ、合わない時はウェイティングに入れます。取り込む前の台帳は、念のため自動の控えに預け直します。',
+      run: (body, m, o) => L.importReservations(body, m, o),
+      pastOption: true,
       // 中身の例として出してよい列（お客様の情報が入らない列だけ）
       sample: ['start', 'end', 'cancel', 'visit', 'source', 'tables', 'courses'],
-      done: (r) => '取り込みました：新しく ' + r.added + '件・入れ替え ' + r.updated + '件' + (r.first ? '（' + r.first.replace(/-/g, '/') + ' 〜 ' + r.last.replace(/-/g, '/') + ' の予約）' : '') + '。取り込まなかった予約：過去 ' + r.past + '件・キャンセル／No Show ' + r.cancelled + '件・ご来店済み ' + r.visited + '件・読めなかった ' + r.skipped + '件'
+      done: (r) => '取り込みました：新しく ' + (r.added || 0) + '件・入れ替え ' + (r.updated || 0) + '件' + (r.first ? '（' + r.first.replace(/-/g, '/') + ' 〜 ' + r.last.replace(/-/g, '/') + ' の予約）' : '')
+        + (r.pastVisits || r.pastCancels ? '。そのうち過去の来店 ' + (r.pastVisits || 0) + '件・過去のキャンセル／No Show ' + (r.pastCancels || 0) + '件' : '')
+        + '。取り込まなかった予約：過去 ' + (r.past || 0) + '件・キャンセル／No Show ' + (r.cancelled || 0) + '件・ご来店済み ' + (r.visited || 0) + '件・読めなかった ' + (r.skipped || 0) + '件'
         + (r.noTable ? '。テーブルが決まっていない予約 ' + r.noTable + '件（ウェイティング）' : '') + (r.overlaps ? '。テーブルが重なる予約 ' + r.overlaps + '件（予約台帳の！で確かめてください）' : ''),
     },
   };
@@ -1646,68 +1649,103 @@
   }
   function importSection(kind) {
     const K = IMPORTS[kind || 'customers'];
-    const fileIn = h('input', { type: 'file', accept: '.csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    // ファイルは何個でもまとめて選べる（トレタで1日ずつ・1か月ずつ書き出したファイルを一度に入れる）
+    const fileIn = h('input', { type: 'file', multiple: true, accept: '.csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     const area = h('div');
     const go = (fn) => async () => { try { await fn(); } catch (e) { fail(e); } };
+    const norm = (x) => String(x || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
     fileIn.addEventListener('change', async () => {
       area.replaceChildren();
-      const f = fileIn.files && fileIn.files[0];
-      if (!f) return;
+      const list = [...(fileIn.files || [])];
+      if (!list.length) return;
       try {
-        const rows = await readTable(f);
-        // 見出しの行を探す（上に題名などの行があっても読めるように、最初の10行から列の名前が合う行を選ぶ）
-        let hi = 0;
-        for (let i = 0; i < Math.min(rows.length, 10); i++) {
-          const n = K.fields().filter(([, , test]) => rows[i].some((x) => test(String(x || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase()))).length;
-          if (n >= 3) { hi = i; break; }
+        area.replaceChildren(h('p', { class: 'muted', text: list.length + '個のファイルを読んでいます…' }));
+        const files = [], bad = [];
+        for (const f of list) {
+          try {
+            const rows = await readTable(f);
+            // 見出しの行を探す（上に題名などの行があっても読めるように、最初の10行から列の名前が合う行を選ぶ）
+            let hi = -1;
+            for (let i = 0; i < Math.min(rows.length, 10); i++) {
+              const n = K.fields().filter(([, , test]) => rows[i].some((x) => test(norm(x)))).length;
+              if (n >= 3) { hi = i; break; }
+            }
+            if (hi < 0) hi = 0;
+            const header = rows[hi] || [], body = rows.slice(hi + 1).filter((r) => r.some((x) => String(x || '').trim()));
+            files.push({ name: f.name, header, body });
+          } catch (e) { bad.push(f.name + '：' + e.message); }
         }
-        const header = rows[hi] || [], body = rows.slice(hi + 1).filter((r) => r.some((x) => String(x || '').trim()));
-        if (!body.length) throw new Error(K.noun + 'の行が見つかりません（見出しの行の下に' + K.noun + 'が並んだ、CSVかExcel（.xlsx）のファイルを選んでください）');
-        const map = K.guess(header);
+        const total = files.reduce((n, f) => n + f.body.length, 0);
+        if (!total) throw new Error(K.noun + 'の行が見つかりません（見出しの行の下に' + K.noun + 'が並んだ、CSVかExcel（.xlsx）のファイルを選んでください）' + (bad.length ? '\n' + bad.join('\n') : ''));
+        // 列の当てはめは最初のファイルで決め、見出しが同じファイルには同じ当てはめを使う（違うファイルは自動で当てはめる）
+        const first = files.find((f) => f.body.length) || files[0];
+        const map = K.guess(first.header);
         const opts = [['', '（入れない）'], ...K.fields().map(([k, label]) => [k, label])];
-        const sels = header.map((name, j) => {
-          const s = h('select', { 'aria-label': name + 'を入れる所' }, opts.map(([k, label]) => h('option', { value: k, text: label })));
-          s.value = map[j] || '';
-          return s;
+        const sels = first.header.map((name, j) => {
+          const s0 = h('select', { 'aria-label': name + 'を入れる所' }, opts.map(([k, label]) => h('option', { value: k, text: label })));
+          s0.value = map[j] || '';
+          return s0;
         });
+        const sameHead = (f) => f.header.length === first.header.length && f.header.every((x, j) => norm(x) === norm(first.header[j]));
+        const mapOf = (f, m) => (sameHead(f) ? m : K.guess(f.header));
         const used = map.filter(Boolean).length;
         // うまく取り込めない時に確かめられるよう、お客様の情報が入らない列の中身を少しだけ見せる
+        let pastCount = 0;
         const sampleBox = K.sample ? (() => {
           const lines = [];
           for (const k of K.sample) {
-            const j = map.indexOf(k);
-            if (j < 0) continue;
-            const vals = body.map((r) => String(r[j] == null ? '' : r[j]).trim());
+            const vals = [];
+            for (const f of files) { const j = mapOf(f, map).indexOf(k); if (j >= 0) for (const r of f.body) vals.push(String(r[j] == null ? '' : r[j]).trim()); }
+            if (!vals.length) continue;
             const uniq = [...new Set(vals.filter(Boolean))];
             const label = (K.fields().find(([x]) => x === k) || [, k])[1];
             lines.push(label + '：' + (uniq.slice(0, 5).map((x) => '「' + x.slice(0, 30) + '」').join(' ') || '（全部空）') + (uniq.length > 5 ? ' ほか' + (uniq.length - 5) + '種類' : '') + (vals.some((x) => !x) ? '・空 ' + vals.filter((x) => !x).length + '件' : ''));
           }
-          if (map.includes('start')) {
-            const ds = body.map((r) => C.dateTimeIn(r[map.indexOf('start')])).filter(Boolean).map((x) => x.d).sort();
-            lines.unshift('予約の日付：' + (ds.length ? ds[0].replace(/-/g, '/') + ' 〜 ' + ds[ds.length - 1].replace(/-/g, '/') + '（読めた日付 ' + ds.length + '件・そのうち今日から先 ' + ds.filter((x) => x >= S.today).length + '件）' : '読めた日付がありません'));
-          }
+          const ds = [];
+          for (const f of files) { const j = mapOf(f, map).indexOf('start'); if (j >= 0) for (const r of f.body) { const x = C.dateTimeIn(r[j]); if (x) ds.push(x.d); } }
+          ds.sort();
+          pastCount = ds.filter((x) => x < S.today).length;
+          lines.unshift('予約の日付：' + (ds.length ? ds[0].replace(/-/g, '/') + ' 〜 ' + ds[ds.length - 1].replace(/-/g, '/') + '（読めた日付 ' + ds.length + '件・そのうち過去 ' + pastCount + '件・今日から先 ' + (ds.length - pastCount) + '件）' : '読めた日付がありません'));
           return h('details', null, h('summary', { text: '中身の例を見る（うまく取り込めない時に。お客様の情報は出しません）' }), h('ul', null, lines.map((x) => h('li', { text: x }))));
         })() : null;
-        area.append(
-          h('p', { text: '「' + f.name + '」：' + K.noun + ' ' + body.length + '件・列 ' + header.length + '個（そのうち ' + used + '個を自動で当てはめました）' }),
+        // 過去の予約も入れるか（予約の取り込みだけ）
+        const pastCb = K.pastOption ? h('input', { type: 'checkbox', checked: pastCount > 0 }) : null;
+        area.replaceChildren(...[
+          h('p', { text: (files.length > 1 ? 'ファイル ' + files.length + '個' : '「' + first.name + '」') + '：' + K.noun + ' ' + total + '件・列 ' + first.header.length + '個（そのうち ' + used + '個を自動で当てはめました）' }),
+          bad.length ? h('p', { class: 'err', text: '読めなかったファイル：' + bad.join('、') }) : null,
           h('details', { open: used < 10 }, h('summary', { text: '列の当てはめを確かめる・直す' }),
-            h('div', { class: 'table-wrap', style: 'max-height:360px' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', { text: 'CSVの列' }), h('th', { text: '台帳の項目' }))),
-              h('tbody', null, header.map((name, j) => h('tr', null, h('td', { text: name || '（見出しなし）' }), h('td', null, sels[j]))))))),
+            h('div', { class: 'table-wrap', style: 'max-height:360px' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', { text: '列の名前' }), h('th', { text: '台帳の項目' }))),
+              h('tbody', null, first.header.map((name, j) => h('tr', null, h('td', { text: name || '（見出しなし）' }), h('td', null, sels[j]))))))),
           sampleBox,
+          pastCb ? h('label', { class: 'chk', style: 'margin:8px 0;display:flex;gap:6px;align-items:flex-start' }, pastCb,
+            h('span', { text: '過去の予約も取り込む（来店・キャンセルの記録として入れます。トレタから取り込んだお客様の来店回数は、二重に数えません）' })) : null,
           h('p', { class: 'hint', text: K.rule }),
-          h('div', { class: 'actions' }, h('button', { class: 'primary', text: 'このファイルを取り込む', onclick: go(async () => {
-            const m = sels.map((s) => s.value);
+          h('div', { class: 'actions' }, h('button', { class: 'primary', text: files.length > 1 ? 'この' + files.length + '個のファイルを取り込む' : 'このファイルを取り込む', onclick: go(async () => {
+            const m = sels.map((s0) => s0.value);
             if (!m.some((k) => K.need.includes(k))) throw new Error(K.needMsg);
-            if (!(await ask(K.noun + 'を取り込みます', body.length + '件の' + K.noun + 'を取り込みます。\n取り込んだ内容は、ほかの端末にも届きます。', { ok: '取り込む' }))) return;
+            const past = !!(pastCb && pastCb.checked);
+            if (!(await ask(K.noun + 'を取り込みます', total + '件の' + K.noun + 'を取り込みます' + (past ? '（過去の予約も入れます）' : '') + '。\n取り込んだ内容は、ほかの端末にも届きます。', { ok: '取り込む' }))) return;
             if (acct) { try { await acct.autoBackup(L.db, true); } catch (e) { /* つながっていない時は、この端末の今日の控えが残る */ } }
-            const r = K.run(body, m);
+            area.replaceChildren(h('p', { class: 'muted', text: '取り込んでいます…（件数が多いと少し時間がかかります）' }));
+            await new Promise((r) => setTimeout(r, 50));
+            const sum = { problems: [] };
+            for (const f of files) {
+              if (!f.body.length) continue;
+              const r = K.run(f.body, mapOf(f, m), { past });
+              for (const [k, v] of Object.entries(r)) {
+                if (k === 'problems') sum.problems.push(...v.map((x) => (files.length > 1 ? f.name + '：' : '') + x));
+                else if (k === 'first') { if (v && (!sum.first || v < sum.first)) sum.first = v; }
+                else if (k === 'last') { if (v && (!sum.last || v > sum.last)) sum.last = v; }
+                else if (typeof v === 'number') sum[k] = (sum[k] || 0) + v;
+              }
+            }
             await persist();
             fileIn.value = '';
-            area.replaceChildren(...[h('p', { text: K.done(r) }),
-              r.problems.length ? h('details', null, h('summary', { text: '確かめてほしい行（' + r.problems.length + '件）' }), h('ul', null, r.problems.map((x) => h('li', { text: x })))) : null].filter(Boolean));
+            area.replaceChildren(...[h('p', { text: K.done(sum) }),
+              sum.problems.length ? h('details', null, h('summary', { text: '確かめてほしい行（' + sum.problems.length + '件）' }), h('ul', null, sum.problems.slice(0, 200).map((x) => h('li', { text: x })))) : null].filter(Boolean));
             toast('取り込みました');
-          }) })));
-      } catch (e) { area.replaceChildren(h('p', { class: 'err', text: e.message })); }
+          }) }))].filter(Boolean));
+      } catch (e) { area.replaceChildren(h('p', { class: 'err', style: 'white-space:pre-wrap', text: e.message })); }
     });
     return h('div', { class: 'csv-sec' }, h('h3', { text: K.title }),
       h('p', { class: 'hint', text: K.intro }),
