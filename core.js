@@ -135,6 +135,139 @@
     if (used.size < 5 && header.length === TORETA_ORDER.length) return [...TORETA_ORDER];
     return map;
   }
+  // ---------- Excel（.xlsx）を読む ----------
+  // トレタの予約は Excel で書き出される（本人：2026-11-29）。ファイルはこの端末の中だけで読み、外へ送らない。
+  // .xlsx は ZIP の中に XML が入った形。inflateRaw（圧縮を戻す関数）は、ブラウザと試験で別のものを渡す
+  function unxml(x) {
+    return String(x || '').replace(/&(lt|gt|amp|quot|apos|#\d+|#x[0-9a-f]+);/gi, (m, e) => {
+      const k = e.toLowerCase();
+      if (k === 'lt') return '<'; if (k === 'gt') return '>'; if (k === 'amp') return '&'; if (k === 'quot') return '"'; if (k === 'apos') return "'";
+      const n = k[1] === 'x' ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10);
+      return Number.isFinite(n) && n > 0 && n < 0x110000 ? String.fromCodePoint(n) : '';
+    }).replace(/_x([0-9A-Fa-f]{4})_/g, (m, hx) => String.fromCharCode(parseInt(hx, 16)));
+  }
+  function xattrs(tag) { const o = {}; for (const m of String(tag).matchAll(/([\w:]+)\s*=\s*"([^"]*)"/g)) o[m[1].replace(/^.*:/, (x) => (m[1] === 'r:id' ? 'r:' : ''))] = unxml(m[2]); return o; }
+  // セルの文字（ふりがな＝rPh は入れない）
+  function xtext(x) { return [...String(x || '').replace(/<rPh\b[\s\S]*?<\/rPh>/g, '').matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g)].map((t) => unxml(t[1])).join(''); }
+  const XLSX_DATE_IDS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 45, 46, 47, 50, 51, 52, 53, 54, 55, 56, 57, 58]);
+  async function readXlsx(buf, inflateRaw) {
+    const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const notX = () => bad('Excelのファイルが読めません（壊れているか、.xlsx の形ではありません）');
+    if (u8.length < 22) throw notX();
+    let eocd = -1;
+    for (let i = u8.length - 22; i >= Math.max(0, u8.length - 65557); i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    if (eocd < 0) throw notX();
+    const count = dv.getUint16(eocd + 10, true);
+    let ptr = dv.getUint32(eocd + 16, true);
+    const files = new Map(), dec = new TextDecoder('utf-8');
+    for (let k = 0; k < count && ptr + 46 <= u8.length; k++) {
+      if (dv.getUint32(ptr, true) !== 0x02014b50) break;
+      const method = dv.getUint16(ptr + 10, true), csize = dv.getUint32(ptr + 20, true), usize = dv.getUint32(ptr + 24, true);
+      const nlen = dv.getUint16(ptr + 28, true), xlen = dv.getUint16(ptr + 30, true), clen = dv.getUint16(ptr + 32, true), off = dv.getUint32(ptr + 42, true);
+      files.set(dec.decode(u8.subarray(ptr + 46, ptr + 46 + nlen)), { method, csize, usize, off });
+      ptr += 46 + nlen + xlen + clen;
+    }
+    let total = 0;
+    const read = async (name) => {
+      const f = files.get(name.replace(/^\//, ''));
+      if (!f) return null;
+      total += f.usize;
+      if (total > 200 * 1024 * 1024) throw bad('Excelのファイルが大きすぎます');
+      const lnl = dv.getUint16(f.off + 26, true), lxl = dv.getUint16(f.off + 28, true);
+      const start = f.off + 30 + lnl + lxl, data = u8.subarray(start, start + f.csize);
+      let out;
+      if (f.method === 0) out = data;
+      else if (f.method === 8) out = await inflateRaw(data);
+      else throw bad('Excelのファイルの圧縮の形が読めません');
+      return dec.decode(out);
+    };
+    // どのシートを読むか：ブックの最初のシート
+    const wb = (await read('xl/workbook.xml')) || '';
+    const date1904 = /\bdate1904\s*=\s*"(1|true)"/.test(wb);
+    let sheetPath = '';
+    const first = /<sheet\b[^>]*>/.exec(wb);
+    const rels = (await read('xl/_rels/workbook.xml.rels')) || '';
+    if (first) {
+      const rid = xattrs(first[0])['r:id'];
+      for (const m of rels.matchAll(/<Relationship\b[^>]*>/g)) {
+        const a = xattrs(m[0]);
+        if (a.Id === rid && a.Target) { sheetPath = a.Target.startsWith('/') ? a.Target.slice(1) : 'xl/' + a.Target.replace(/^\.\//, ''); break; }
+      }
+    }
+    if (!sheetPath || !files.has(sheetPath)) sheetPath = [...files.keys()].filter((n) => /^xl\/worksheets\/sheet\d+\.xml$/.test(n)).sort((a, b) => parseInt(a.replace(/\D/g, ''), 10) - parseInt(b.replace(/\D/g, ''), 10))[0];
+    if (!sheetPath) throw notX();
+    // 共有の文字
+    const ss = [];
+    const sx = await read('xl/sharedStrings.xml');
+    if (sx) for (const m of sx.matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g)) ss.push(xtext(m[1] || ''));
+    // 日付の書式のセルを見分ける
+    const stx = (await read('xl/styles.xml')) || '';
+    const fmts = new Map();
+    for (const m of stx.matchAll(/<numFmt\b[^>]*>/g)) { const a = xattrs(m[0]); fmts.set(+a.numFmtId, a.formatCode || ''); }
+    const xfs = [];
+    const cx = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/.exec(stx);
+    if (cx) for (const m of cx[1].matchAll(/<xf\b[^>]*>/g)) xfs.push(+(xattrs(m[0]).numFmtId || 0));
+    const isDateStyle = (si) => {
+      const id = xfs[si];
+      if (id == null) return false;
+      if (XLSX_DATE_IDS.has(id)) return true;
+      const code = fmts.get(id);
+      if (!code) return false;
+      const c = code.replace(/"[^"]*"/g, '').replace(/\[[^\]]*\]/g, '').replace(/\\./g, '');
+      return /[ymdhs]|年|月|日|時|分/i.test(c) && !/^general$/i.test(c);
+    };
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const fromSerial = (v) => {
+      let x = v + (date1904 ? 1462 : 0);
+      x = Math.round(x * 1440) / 1440;
+      const ms = Math.round((x - 25569) * 86400000), d = new Date(ms);
+      const hm = pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes());
+      if (x < 1) return hm;
+      const ymd = d.getUTCFullYear() + '/' + pad2(d.getUTCMonth() + 1) + '/' + pad2(d.getUTCDate());
+      return x % 1 === 0 ? ymd : ymd + ' ' + hm;
+    };
+    const colIdx = (ref) => { const m = /^([A-Z]+)/.exec(ref || ''); if (!m) return -1; let n = 0; for (const ch of m[1]) n = n * 26 + ch.charCodeAt(0) - 64; return n - 1; };
+    const sh = await read(sheetPath);
+    const rows = [];
+    let rnext = 0;
+    for (const rm of sh.matchAll(/<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/g)) {
+      const ra = xattrs(rm[1]);
+      const ri = ra.r ? +ra.r - 1 : rnext;
+      rnext = ri + 1;
+      if (ri > 100000) break;
+      const row = [];
+      let cnext = 0;
+      for (const cm of (rm[2] || '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+        const a = xattrs(cm[1]), inner = cm[2] || '';
+        let ci = colIdx(a.r); if (ci < 0) ci = cnext;
+        cnext = ci + 1;
+        if (ci > 500) continue;
+        const vm = /<v>([\s\S]*?)<\/v>/.exec(inner), v = vm ? vm[1] : '';
+        let val = '';
+        if (a.t === 's') val = ss[+v] || '';
+        else if (a.t === 'inlineStr') val = xtext((/<is>([\s\S]*?)<\/is>/.exec(inner) || [])[1]);
+        else if (a.t === 'b') val = v === '1' ? 'TRUE' : v === '0' ? 'FALSE' : '';
+        else if (a.t === 'str' || a.t === 'e' || a.t === 'd') val = unxml(v);
+        else if (v !== '') {
+          const num = +v;
+          if (!Number.isFinite(num)) val = unxml(v);
+          else if (a.s != null && isDateStyle(+a.s)) val = fromSerial(num);
+          else val = Number.isInteger(num) ? String(num) : String(+num.toPrecision(15));
+        }
+        while (row.length < ci) row.push('');
+        row[ci] = val;
+      }
+      while (rows.length < ri) rows.push([]);
+      rows[ri] = row;
+    }
+    while (rows.length && !rows[rows.length - 1].some((x) => String(x).trim())) rows.pop();
+    const width = Math.max(0, ...rows.map((r) => r.length));
+    return rows.map((r) => { const o = r.slice(); while (o.length < width) o.push(''); return o; });
+  }
+  // Excel で数として入った電話番号は、先頭の0が消えていることがある（例：9012345678）。日本の番号の形なら0を戻す
+  function fixPhone(x) { const t = String(x == null ? '' : x).normalize('NFKC').trim(); return /^[1-9]\d{8,9}$/.test(t) ? '0' + t : t; }
+
   // ---------- トレタの予約CSV ----------
   // 本人が見せてくれたトレタの予約CSVの見出し（2026-11-29）に合わせる
   const RES_IMPORT_FIELDS = [
@@ -779,6 +912,7 @@
         }
         const v = {};
         map.forEach((k, j) => { if (k && row[j] != null) v[k] = str(row[j], k === 'history' ? 20000 : k === 'memo' ? 1000 : 200); });
+        for (const k of ['phone', 'phone2', 'workPhone']) if (v[k]) v[k] = fixPhone(v[k]);
         const input = {};
         for (const k of ['lastName', 'firstName', 'lastKana', 'firstKana', 'phone', ...Object.keys(CUST_TEXT)]) if (v[k]) input[k] = v[k];
         if (v.gender) input.gender = pick(v.gender, { 1: '男性', 2: '女性', 3: '不明' });
@@ -872,6 +1006,7 @@
         const line = (i + 2) + '行目';
         const v = {};
         map.forEach((k, j) => { if (k && row[j] != null) v[k] = str(row[j], k === 'memo' ? 1000 : 300); });
+        for (const k of ['phone', 'phone2']) if (v[k]) v[k] = fixPhone(v[k]);
         if (!Object.values(v).some(Boolean)) return;
         const at = dateTimeIn(v.start);
         if (!at || !at.t) { res.skipped++; note(line + '：予約の日時が読めないので飛ばしました'); return; }
@@ -1389,7 +1524,7 @@
     }
   }
 
-  const api = { Ledger, emptyDb, SOURCES, STATUSES, normPhone, normText, localDate, toMin, toTime, isDate, addDays, ymAdd, monday, WALKIN, parseCsv, guessImportMap, IMPORT_FIELDS, RES_IMPORT_FIELDS, guessResMap, dateTimeIn, datesIn, historyIn, defaultHours, hoursFor, slotAt, hoursText, weekday };
+  const api = { Ledger, emptyDb, SOURCES, STATUSES, normPhone, normText, localDate, toMin, toTime, isDate, addDays, ymAdd, monday, WALKIN, parseCsv, readXlsx, fixPhone, guessImportMap, IMPORT_FIELDS, RES_IMPORT_FIELDS, guessResMap, dateTimeIn, datesIn, historyIn, defaultHours, hoursFor, slotAt, hoursText, weekday };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.YoyakuCore = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

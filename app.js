@@ -1611,7 +1611,7 @@
     customers: {
       title: 'トレタの顧客データを取り込む', noun: 'お客様', fields: () => C.IMPORT_FIELDS, guess: (hd) => C.guessImportMap(hd),
       need: ['lastName', 'firstName', 'lastKana', 'firstKana', 'phone'], needMsg: 'お名前か電話番号の列を、どこかに当てはめてください',
-      intro: 'トレタの管理画面で書き出した「顧客」のCSVを選んでください。ファイルはこの端末の中だけで読み、外には送りません。取り込んだあと、CSVのファイルは消してください。',
+      intro: 'トレタの管理画面で書き出した「顧客」のCSVかExcel（.xlsx）のファイルを選んでください。ファイルはこの端末の中だけで読み、外には送りません。取り込んだあと、CSVのファイルは消してください。',
       rule: '同じお客様（トレタの顧客ID、または同じ電話番号でお名前が合う方）は、1人にまとめます。CSVの空の欄で、今入っている情報は消しません。取り込む前の台帳は、念のため自動の控えに預け直します。',
       run: (body, m) => L.importCustomers(body, m),
       done: (r) => '取り込みました：新しく ' + r.added + '件・まとめた（更新） ' + r.updated + '件・飛ばした ' + r.skipped + '件',
@@ -1619,16 +1619,32 @@
     reservations: {
       title: 'トレタの予約データを取り込む', noun: '予約', fields: () => C.RES_IMPORT_FIELDS, guess: (hd) => C.guessResMap(hd),
       need: ['start'], needMsg: '「予約時間」の列を、「予約の日時」に当てはめてください',
-      intro: 'トレタの管理画面で書き出した「予約」のCSVを選んでください。先に「トレタの顧客データを取り込む」と、設定のテーブル（トレタと同じ名前）を済ませておくと、お客様とテーブルがそのままつながります。ファイルはこの端末の中だけで読み、外には送りません。取り込んだあと、CSVのファイルは消してください。',
+      intro: 'トレタの管理画面で書き出した「予約」のExcel（.xlsx）かCSVのファイルを選んでください。先に「トレタの顧客データを取り込む」と、設定のテーブル（トレタと同じ名前）を済ませておくと、お客様とテーブルがそのままつながります。ファイルはこの端末の中だけで読み、外には送りません。取り込んだあと、CSVのファイルは消してください。',
       rule: '今日から先の予約だけを取り込みます（過去の来店は、顧客データの来店回数に入っているため）。キャンセル・No Show・ご来店済みの予約は取り込みません。同じ予約ID（トレタ）は、もう一度取り込んでも1件のままです。テーブルは名前でつなぎ、合わない時はウェイティングに入れます。取り込む前の台帳は、念のため自動の控えに預け直します。',
       run: (body, m) => L.importReservations(body, m),
       done: (r) => '取り込みました：新しく ' + r.added + '件・入れ替え ' + r.updated + '件。取り込まなかった予約：過去 ' + r.past + '件・キャンセル／No Show ' + r.cancelled + '件・ご来店済み ' + r.visited + '件・読めなかった ' + r.skipped + '件'
         + (r.noTable ? '。テーブルが決まっていない予約 ' + r.noTable + '件（ウェイティング）' : '') + (r.overlaps ? '。テーブルが重なる予約 ' + r.overlaps + '件（予約台帳の！で確かめてください）' : ''),
     },
   };
+  // Excel（.xlsx）の圧縮を戻す（ブラウザの機能を使う。外へは送らない）
+  async function inflateRaw(u8) {
+    if (typeof DecompressionStream === 'undefined') throw new Error('この端末のブラウザではExcelのファイルが読めません。iPad・iPhoneを新しくするか、トレタで「CSV」で書き出してください');
+    const out = await new Response(new Blob([u8]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
+    return new Uint8Array(out);
+  }
+  // CSV・Excel のどちらでも、表（行の並び）にして返す
+  async function readTable(file) {
+    if (file.size > 30 * 1024 * 1024) throw new Error('ファイルが大きすぎます（30MBまで）');
+    const buf = await file.arrayBuffer(), u8 = new Uint8Array(buf);
+    if (u8[0] === 0x50 && u8[1] === 0x4b) return C.readXlsx(u8, inflateRaw);
+    if (u8[0] === 0xd0 && u8[1] === 0xcf) throw new Error('古い形のExcel（.xls）は読めません。トレタで「.xlsx」か「CSV」で書き出すか、Numbers・Excelで「.xlsx」か「CSV」に保存し直してください');
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (e) { text = new TextDecoder('shift_jis').decode(buf); }
+    return C.parseCsv(text);
+  }
   function importSection(kind) {
     const K = IMPORTS[kind || 'customers'];
-    const fileIn = h('input', { type: 'file', accept: '.csv,text/csv' });
+    const fileIn = h('input', { type: 'file', accept: '.csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     const area = h('div');
     const go = (fn) => async () => { try { await fn(); } catch (e) { fail(e); } };
     fileIn.addEventListener('change', async () => {
@@ -1636,12 +1652,15 @@
       const f = fileIn.files && fileIn.files[0];
       if (!f) return;
       try {
-        const buf = await f.arrayBuffer();
-        let text;
-        try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (e) { text = new TextDecoder('shift_jis').decode(buf); }
-        const rows = C.parseCsv(text);
-        if (rows.length < 2) throw new Error(K.noun + 'の行が見つかりません（1行目が見出し、2行目から' + K.noun + 'の形のCSVを選んでください）');
-        const header = rows[0], body = rows.slice(1);
+        const rows = await readTable(f);
+        // 見出しの行を探す（上に題名などの行があっても読めるように、最初の10行から列の名前が合う行を選ぶ）
+        let hi = 0;
+        for (let i = 0; i < Math.min(rows.length, 10); i++) {
+          const n = K.fields().filter(([, , test]) => rows[i].some((x) => test(String(x || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase()))).length;
+          if (n >= 3) { hi = i; break; }
+        }
+        const header = rows[hi] || [], body = rows.slice(hi + 1).filter((r) => r.some((x) => String(x || '').trim()));
+        if (!body.length) throw new Error(K.noun + 'の行が見つかりません（見出しの行の下に' + K.noun + 'が並んだ、CSVかExcel（.xlsx）のファイルを選んでください）');
         const map = K.guess(header);
         const opts = [['', '（入れない）'], ...K.fields().map(([k, label]) => [k, label])];
         const sels = header.map((name, j) => {
@@ -1656,7 +1675,7 @@
             h('div', { class: 'table-wrap', style: 'max-height:360px' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', { text: 'CSVの列' }), h('th', { text: '台帳の項目' }))),
               h('tbody', null, header.map((name, j) => h('tr', null, h('td', { text: name || '（見出しなし）' }), h('td', null, sels[j]))))))),
           h('p', { class: 'hint', text: K.rule }),
-          h('div', { class: 'actions' }, h('button', { class: 'primary', text: 'このCSVを取り込む', onclick: go(async () => {
+          h('div', { class: 'actions' }, h('button', { class: 'primary', text: 'このファイルを取り込む', onclick: go(async () => {
             const m = sels.map((s) => s.value);
             if (!m.some((k) => K.need.includes(k))) throw new Error(K.needMsg);
             if (!(await ask(K.noun + 'を取り込みます', body.length + '件の' + K.noun + 'を取り込みます。\n取り込んだ内容は、ほかの端末にも届きます。', { ok: '取り込む' }))) return;
