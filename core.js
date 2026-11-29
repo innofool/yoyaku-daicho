@@ -416,6 +416,7 @@
   // 滞在時間・リセットタイム・通常営業の時間はランチ／ディナーごと。曜日ごとに「通常営業・お休み・時間を変える」。休業日は日付で決める
   const SLOTS = [['lunch', 'ランチ'], ['dinner', 'ディナー']];
   const WEEK_KEYS = ['1', '2', '3', '4', '5', '6', '0']; // 月〜日（0は日曜日）
+  const SPECIAL_KEYS = ['hol', 'prehol']; // 祝日・祝前日（入っていなければ「曜日のとおり」）
   function defaultHours(st) {
     st = st || {};
     const le = isTime(st.lunchEnd) ? st.lunchEnd : '17:00';
@@ -428,16 +429,89 @@
     };
   }
   function weekday(date) { return String(new Date(date + 'T00:00:00Z').getUTCDay()); }
-  // その日の営業の枠（ランチ・ディナー）。休業日・お休みの枠は入らない
+
+  // ---------- 日本の祝日（2000年〜2099年。インターネットを使わずに計算する） ----------
+  // 振替休日（日曜の祝日の次の平日）と国民の休日（祝日にはさまれた日）も入れる。
+  // 2019年の即位の日、2020・2021年のオリンピックでの移動も入れている。法律が変わったらここを直す
+  const HOL_CACHE = new Map();
+  function nthMonday(y, m, n) {
+    const first = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();
+    return 1 + ((8 - first) % 7) + (n - 1) * 7;
+  }
+  function holidaysOf(y) {
+    if (HOL_CACHE.has(y)) return HOL_CACHE.get(y);
+    const map = new Map();
+    if (y < 2000 || y > 2099) { HOL_CACHE.set(y, map); return map; }
+    const pad = (n) => String(n).padStart(2, '0');
+    const put = (m, d, name) => map.set(y + '-' + pad(m) + '-' + pad(d), name);
+    const shunbun = Math.floor(20.8431 + 0.242194 * (y - 1980) - Math.floor((y - 1980) / 4));
+    const shubun = Math.floor(23.2488 + 0.242194 * (y - 1980) - Math.floor((y - 1980) / 4));
+    put(1, 1, '元日');
+    put(1, nthMonday(y, 1, 2), '成人の日');
+    put(2, 11, '建国記念の日');
+    if (y >= 2020) put(2, 23, '天皇誕生日');
+    put(3, shunbun, '春分の日');
+    put(4, 29, y >= 2007 ? '昭和の日' : 'みどりの日');
+    put(5, 3, '憲法記念日');
+    if (y >= 2007) put(5, 4, 'みどりの日');
+    put(5, 5, 'こどもの日');
+    if (y === 2020) put(7, 23, '海の日');
+    else if (y === 2021) put(7, 22, '海の日');
+    else put(7, y >= 2003 ? nthMonday(y, 7, 3) : 20, '海の日');
+    if (y === 2020) put(8, 10, '山の日');
+    else if (y === 2021) put(8, 8, '山の日');
+    else if (y >= 2016) put(8, 11, '山の日');
+    put(9, y >= 2003 ? nthMonday(y, 9, 3) : 15, '敬老の日');
+    put(9, shubun, '秋分の日');
+    const sports = y >= 2020 ? 'スポーツの日' : '体育の日';
+    if (y === 2020) put(7, 24, sports);
+    else if (y === 2021) put(7, 23, sports);
+    else put(10, nthMonday(y, 10, 2), sports);
+    put(11, 3, '文化の日');
+    put(11, 23, '勤労感謝の日');
+    if (y <= 2018) put(12, 23, '天皇誕生日');
+    if (y === 2019) { put(5, 1, '天皇の即位の日'); put(10, 22, '即位礼正殿の儀の行われる日'); }
+    // 国民の休日：前の日と次の日が祝日の平日（日曜でない日）
+    const days = [...map.keys()].sort();
+    for (const d of days) {
+      const mid = addDays(d, 1), next = addDays(d, 2);
+      if (map.has(next) && !map.has(mid) && weekday(mid) !== '0') map.set(mid, '休日');
+    }
+    // 振替休日：日曜の祝日のあと、いちばん近い祝日でない日（2007年からは連休の後ろへずれる）
+    for (const d of [...map.keys()].sort()) {
+      if (weekday(d) !== '0') continue;
+      let x = addDays(d, 1);
+      if (y >= 2007) while (map.has(x)) x = addDays(x, 1);
+      if (!map.has(x) && x.slice(0, 4) === String(y)) map.set(x, '振替休日');
+    }
+    HOL_CACHE.set(y, map);
+    return map;
+  }
+  // 祝日なら名前、ちがえば空
+  function holidayName(date) {
+    if (!isDate(date)) return '';
+    return holidaysOf(+date.slice(0, 4)).get(date) || '';
+  }
+  // 祝日は 'hol'、次の日が祝日（祝前日）は 'prehol'、どちらでもなければ空
+  function dayKind(date) {
+    if (holidayName(date)) return 'hol';
+    if (holidayName(addDays(date, 1))) return 'prehol';
+    return '';
+  }
+
+  // その日の営業の枠（ランチ・ディナー）。休業日・お休みの枠は入らない。
+  // 祝日・祝前日は、その欄が「曜日のとおり」でなければ、曜日よりその欄を使う
   function hoursFor(st, date) {
     const H = (st && st.hours) || defaultHours(st);
     if ((H.closedDates || []).includes(date)) return [];
     const w = (H.week || {})[weekday(date)] || {};
+    const kind = dayKind(date);
+    const sp = (kind && (H.week || {})[kind]) || {};
     const out = [];
     for (const [k, label] of SLOTS) {
       const base = H[k];
       if (!base || !base.on) continue;
-      const m = w[k] || { mode: 'normal' };
+      const m = sp[k] || w[k] || { mode: 'normal' };
       if (m.mode === 'off') continue;
       const custom = m.mode === 'custom' && isTime(m.open) && isTime(m.close);
       out.push({ key: k, label, open: custom ? m.open : base.open, close: custom ? m.close : base.close, stay: base.stay, reset: base.reset || 0 });
@@ -478,6 +552,21 @@
     };
   }
 
+  // ---------- フロア図（お店を上から見た図） ----------
+  // 1マス＝画面で20の大きさ。位置と大きさはマスの数で持つ。
+  // テーブル（kind:'table'）はテーブルの設定とつなぎ、図形（kind:'shape'）は壁・カウンター・トイレなどの飾り
+  const FLOOR_SHAPES = ['rect', 'rectO', 'arch', 'archO', 'circle', 'tri', 'square', 'toilet', 'text'];
+  const FLOOR_MAX = { floors: 10, items: 400, w: 120, h: 120 };
+  // テーブルの初めの大きさ（定員から決める。あとで自由に変えられる）
+  function tableSize(cap) {
+    cap = +cap || 2;
+    if (cap <= 2) return { w: 3, h: 3 };
+    if (cap <= 4) return { w: 4, h: 3 };
+    if (cap <= 6) return { w: 5, h: 3 };
+    if (cap <= 8) return { w: 6, h: 3 };
+    return { w: 8, h: 3 };
+  }
+
   function strList(v, maxItems, maxLen, name) {
     if (!Array.isArray(v) || v.length > maxItems) throw bad(name + 'が正しくありません');
     return [...new Set(v.map((x) => str(x, maxLen)).filter(Boolean))];
@@ -497,6 +586,7 @@
       if (!Array.isArray(d.custAttrs)) d.custAttrs = DEFAULT_CUST_ATTRS.slice();
       if (!d.free) d.free = { label: '自由設定欄', options: [] };
       if (!d.dayInfo) d.dayInfo = {};
+      if (!Array.isArray(d.floors)) d.floors = [];
       if (d.settings && !d.settings.hours) d.settings.hours = defaultHours(d.settings);
       for (const t of d.tables) { if (t.min == null) t.min = 1; if (t.smoke == null) t.smoke = ''; }
       if (d.seq.reservation == null) {
@@ -544,18 +634,20 @@
         H[k] = { on, open, close, stay: int(v.stay, 15, 720, label + 'の滞在時間'), reset: int(v.reset || 0, 0, 180, label + 'のリセットタイム') };
       }
       if (!H.lunch.on && !H.dinner.on) throw bad('ランチかディナーのどちらかは営業にしてください');
-      for (const wd of WEEK_KEYS) {
+      for (const wd of [...WEEK_KEYS, ...SPECIAL_KEYS]) {
         const w = (x.week || {})[wd];
         if (!w) continue;
+        const special = SPECIAL_KEYS.includes(wd);
         const o = {};
         for (const [k, label] of SLOTS) {
           const m = w[k] || {};
-          const mode = ['normal', 'off', 'custom'].includes(m.mode) ? m.mode : 'normal';
+          // 曜日の欄は「通常営業」なら残さない。祝日・祝前日の欄は「通常営業」も残す（残さないと「曜日のとおり」）
+          const mode = ['normal', 'off', 'custom'].includes(m.mode) ? m.mode : special ? 'weekday' : 'normal';
           if (mode === 'custom') {
             const open = str(m.open, 5), close = str(m.close, 5);
-            if (!isTime(open) || !isTime(close) || toMin(close) <= toMin(open)) throw bad('曜日ごとの' + label + 'の時間が正しくありません');
+            if (!isTime(open) || !isTime(close) || toMin(close) <= toMin(open)) throw bad((special ? (wd === 'hol' ? '祝日' : '祝前日') : '曜日ごと') + 'の' + label + 'の時間が正しくありません');
             o[k] = { mode, open, close };
-          } else if (mode === 'off') o[k] = { mode };
+          } else if (mode === 'off' || (special && mode === 'normal')) o[k] = { mode };
         }
         if (Object.keys(o).length) H.week[wd] = o;
       }
@@ -573,9 +665,45 @@
       };
     }
 
+    // フロア図の設定を確かめて形をそろえる。知らないテーブルの置き場所は捨てる
+    _floorsIn(list) {
+      if (!Array.isArray(list) || list.length > FLOOR_MAX.floors) throw bad('フロアは' + FLOOR_MAX.floors + 'つまでです');
+      const tableIds = new Set(this.db.tables.map((t) => t.id));
+      const num = (v, lo, hi) => { const n = Math.round(+v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : lo; };
+      const names = new Set();
+      return list.map((f, fi) => {
+        const name = str(f && f.name, 20) || 'フロア' + (fi + 1);
+        if (names.has(name)) throw bad('同じ名前のフロアがあります：' + name);
+        names.add(name);
+        const w = num(f.w, 10, FLOOR_MAX.w), hh = num(f.h, 10, FLOOR_MAX.h);
+        const items = Array.isArray(f.items) ? f.items : [];
+        if (items.length > FLOOR_MAX.items) throw bad('1つのフロアに置けるのは' + FLOOR_MAX.items + 'こまでです');
+        const placed = new Set();
+        const out = [];
+        for (const it of items) {
+          if (!it || typeof it !== 'object') continue;
+          // 大きさを先に決め、図の外にはみ出さないように位置をそろえる
+          const iw = num(it.w, 1, w), ih = num(it.h, 1, hh);
+          const base = {
+            id: /^[a-z0-9_]{1,40}$/i.test(it.id || '') ? it.id : newId('f_'),
+            x: num(it.x, 0, w - iw), y: num(it.y, 0, hh - ih), w: iw, h: ih,
+          };
+          if (it.kind === 'table') {
+            // 同じテーブルは1つのフロアに1回だけ
+            if (!tableIds.has(it.tableId) || placed.has(it.tableId)) continue;
+            placed.add(it.tableId);
+            out.push({ ...base, kind: 'table', tableId: it.tableId, shape: it.shape === 'round' ? 'round' : 'rect' });
+          } else if (it.kind === 'shape' && FLOOR_SHAPES.includes(it.shape)) {
+            out.push({ ...base, kind: 'shape', shape: it.shape, rot: [0, 90, 180, 270].includes(+it.rot) ? +it.rot : 0, label: str(it.label, 20) });
+          }
+        }
+        return { id: /^[a-z0-9_]{1,40}$/i.test((f && f.id) || '') ? f.id : newId('fl_'), name, w, h: hh, items: out };
+      });
+    }
+
     bootstrap() {
       const d = this.db;
-      return { settings: d.settings, tables: d.tables, courses: d.courses, sources: SOURCES, staff: d.staff, resTags: d.resTags, custAttrs: d.custAttrs, free: d.free, counts: { customers: d.customers.length, reservations: d.reservations.length } };
+      return { settings: d.settings, tables: d.tables, floors: d.floors || [], courses: d.courses, sources: SOURCES, staff: d.staff, resTags: d.resTags, custAttrs: d.custAttrs, free: d.free, counts: { customers: d.customers.length, reservations: d.reservations.length } };
     }
 
     updateSettings(input) {
@@ -612,7 +740,10 @@
         // 外したテーブルに入っていた予約はウェイティングにする
         const ids = new Set(d.tables.map((t) => t.id));
         for (const r of d.reservations) r.tableIds = r.tableIds.filter((t) => ids.has(t));
+        // フロア図からも、外したテーブルを取る
+        for (const f of d.floors || []) f.items = f.items.filter((it) => it.kind !== 'table' || ids.has(it.tableId));
       }
+      if (input.floors) d.floors = this._floorsIn(input.floors);
       if (input.courses) {
         if (!Array.isArray(input.courses) || input.courses.length > 200) throw bad('コースの設定が正しくありません');
         d.courses = input.courses.map((c) => {
@@ -1401,7 +1532,7 @@
       const le = toMin(this.db.settings.lunchEnd), days = {};
       for (let s = start; s <= end; s = addDays(s, 1)) {
         const open = hoursFor(this.db.settings, s).map((x) => x.key);
-        days[s] = { lunch: { groups: 0, guests: 0, off: !open.includes('lunch') }, dinner: { groups: 0, guests: 0, off: !open.includes('dinner') }, info: this.db.dayInfo[s] || '', closed: !open.length };
+        days[s] = { lunch: { groups: 0, guests: 0, off: !open.includes('lunch') }, dinner: { groups: 0, guests: 0, off: !open.includes('dinner') }, info: this.db.dayInfo[s] || '', closed: !open.length, hol: holidayName(s) };
       }
       for (const r of this.db.reservations) {
         if (r.date < start || r.date > end || !ACTIVE.has(r.status)) continue;
@@ -1620,7 +1751,7 @@
     }
   }
 
-  const api = { Ledger, emptyDb, SOURCES, STATUSES, normPhone, normText, localDate, toMin, toTime, isDate, addDays, ymAdd, monday, WALKIN, parseCsv, readXlsx, fixPhone, guessImportMap, IMPORT_FIELDS, RES_IMPORT_FIELDS, guessResMap, dateTimeIn, datesIn, historyIn, defaultHours, hoursFor, slotAt, hoursText, weekday };
+  const api = { Ledger, emptyDb, SOURCES, STATUSES, normPhone, normText, localDate, toMin, toTime, isDate, addDays, ymAdd, monday, WALKIN, parseCsv, readXlsx, fixPhone, guessImportMap, IMPORT_FIELDS, RES_IMPORT_FIELDS, guessResMap, dateTimeIn, datesIn, historyIn, defaultHours, hoursFor, slotAt, hoursText, weekday, holidayName, dayKind, tableSize, FLOOR_SHAPES };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.YoyakuCore = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -519,8 +519,8 @@
     WD.forEach((w, i) => cal.append(h('div', { class: 'wd' + (i === 0 ? ' sun' : i === 6 ? ' sat' : ''), text: w })));
     for (let s = r.start; s <= r.end; s = addDays(s, 1)) {
       const d = r.days[s], wd = parseDate(s).getDay();
-      const cell = h('button', { class: 'day' + (wd === 0 ? ' sun' : wd === 6 ? ' sat' : '') + (s.slice(0, 7) !== S.homeYm ? ' other' : '') + (s === S.today ? ' today' : ''), onclick: () => { S.date = s; show('ledger'); } },
-        h('span', { class: 'dn', text: +s.slice(8) }));
+      const cell = h('button', { class: 'day' + (wd === 0 || d.hol ? ' sun' : wd === 6 ? ' sat' : '') + (s.slice(0, 7) !== S.homeYm ? ' other' : '') + (s === S.today ? ' today' : ''), onclick: () => { S.date = s; show('ledger'); } },
+        h('span', { class: 'dn', text: +s.slice(8) }), d.hol ? h('span', { class: 'holn', text: d.hol }) : '');
       if (d.closed && !d.lunch.groups && !d.dinner.groups) cell.append(h('span', { class: 'cnt closed', text: '休業日' }));
       else if (S.homeMode === 'count') {
         cell.append(h('span', { class: 'cnt' + (d.lunch.off ? ' off' : ''), text: '☀ ' + (d.lunch.off && !d.lunch.groups ? 'お休み' : d.lunch.groups + '組 (' + d.lunch.guests + '名)') }),
@@ -560,12 +560,11 @@
   $('#d-next').addEventListener('click', () => goDate(addDays(S.date, 1)));
   $('#d-today').addEventListener('click', () => goDate(S.today));
   $('#d-input').addEventListener('change', (e) => { if (e.target.value) goDate(e.target.value); });
-  $$('#l-mode [data-mode]').forEach((b) => b.addEventListener('click', () => { S.lmode = b.dataset.mode; S.floor = false; loadDay().catch(fail); }));
+  $$('#l-mode [data-mode]').forEach((b) => b.addEventListener('click', () => { S.lmode = b.dataset.mode; loadDay().catch(fail); }));
   $('#btn-new').addEventListener('click', () => openForm(null, { date: S.date }));
   $('#btn-more').addEventListener('click', () => { $('#morebox').hidden = !$('#morebox').hidden; });
   $('#show-cancel').addEventListener('change', () => renderDayViews());
-  $('#btn-floor').addEventListener('click', () => { S.floor = true; $('#morebox').hidden = true; renderDayViews(); });
-  $('#floor-close').addEventListener('click', () => { S.floor = false; renderDayViews(); });
+  $('#floor-close').addEventListener('click', () => { S.lmode = 'time'; loadDay().catch(fail); });
   $('#btn-print-day').addEventListener('click', () => { S.printDate = S.date; show('print'); });
   function goDate(d) {
     S.date = d;
@@ -580,9 +579,10 @@
     $('#d-input').value = S.date;
     $$('#l-mode [data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === S.lmode));
     const info = $('#day-info');
+    const holNow = C.holidayName(S.date);
     const hoursNow = C.hoursText(S.boot.settings, S.date);
     info.replaceChildren(h('span', { class: 'ic', text: 'ⓘ' }), h('div', { class: 'txt' }, h('span', { class: 'ttl', text: '本日の情報' }), r.info || '情報はありません',
-      h('div', { class: hoursNow === '休業日' ? 'red' : 'muted', style: 'margin-top:2px', text: '営業：' + hoursNow })),
+      h('div', { class: hoursNow === '休業日' ? 'red' : 'muted', style: 'margin-top:2px', text: (holNow ? holNow + '　' : '') + '営業：' + hoursNow })),
       h('button', { class: 'link', text: '変更', onclick: editDayInfo }));
     renderDayViews();
   }
@@ -592,10 +592,12 @@
     try { await api('PUT', '/dayinfo', { date: S.date, text: v }); toast('保存しました'); loadDay().catch(fail); } catch (e) { fail(e); }
   }
   function renderDayViews() {
-    $('#l-time').hidden = S.lmode !== 'time' || S.floor;
-    $('#l-list').hidden = S.lmode !== 'list' || S.floor;
-    $('#l-floor').hidden = !S.floor;
-    if (S.floor) renderFloor();
+    const fl = S.lmode === 'floor';
+    $$('#l-mode [data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === S.lmode));
+    $('#l-time').hidden = S.lmode !== 'time';
+    $('#l-list').hidden = S.lmode !== 'list';
+    $('#l-floor').hidden = !fl;
+    if (fl) renderFloor();
     else if (S.lmode === 'time') renderTime();
     else renderList();
   }
@@ -813,37 +815,351 @@
     t.append(tb);
   }
 
-  // テーブル配置図
+  // ---------- フロア図（お店を上から見た図） ----------
+  // 図はSVGで描く。1マス＝20。テーブルはテーブルの設定とつなぎ、壁・カウンター・トイレなどは図形として置く
+  const CELL = 20;
+  function fsv(tag, attrs, ...kids) {
+    const el = document.createElementNS(SVGNS, tag);
+    if (attrs) for (const [k, v] of Object.entries(attrs)) {
+      if (v == null || v === false) continue;
+      if (k === 'text') el.textContent = v;
+      else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v);
+    }
+    for (const k of kids.flat()) if (k != null && k !== false && k !== '') el.append(k);
+    return el;
+  }
+  const SHAPES = [
+    ['rect', '長方形（壁・カウンター）', 1, 8], ['rectO', '長方形 中ぬき', 2, 6], ['arch', 'アーチ', 4, 4], ['archO', 'アーチ 中ぬき', 4, 4],
+    ['circle', '丸（柱など）', 2, 2], ['tri', '三角', 2, 2], ['square', '正方形', 2, 2], ['toilet', 'トイレ', 2, 2], ['text', '文字（入口など）', 4, 1],
+  ];
+  const SHAPE_NAME = Object.fromEntries(SHAPES.map((x) => [x[0], x[1]]));
+  // 図形の中身（左上を0,0として描く。回す時は真ん中で回す）
+  function shapeBody(it) {
+    const w = it.w * CELL, hh = it.h * CELL, gray = '#b4b8bf', line = '#9ca3af';
+    const kids = [];
+    if (it.shape === 'rect' || it.shape === 'square') kids.push(fsv('rect', { width: w, height: hh, rx: 3, fill: gray }));
+    else if (it.shape === 'rectO') kids.push(fsv('rect', { x: 1.5, y: 1.5, width: w - 3, height: hh - 3, rx: 3, fill: 'none', stroke: line, 'stroke-width': 3 }));
+    else if (it.shape === 'circle') kids.push(fsv('ellipse', { cx: w / 2, cy: hh / 2, rx: w / 2, ry: hh / 2, fill: gray }));
+    else if (it.shape === 'tri') kids.push(fsv('polygon', { points: w / 2 + ',0 ' + w + ',' + hh + ' 0,' + hh, fill: gray }));
+    else if (it.shape === 'arch' || it.shape === 'archO') {
+      const t = Math.max(6, Math.min(w, hh) * 0.3);
+      const d = 'M0,' + hh + ' A' + w + ',' + hh + ' 0 0 1 ' + w + ',0 L' + w + ',' + t + ' A' + (w - t) + ',' + (hh - t) + ' 0 0 0 ' + t + ',' + hh + ' Z';
+      kids.push(it.shape === 'arch' ? fsv('path', { d, fill: gray }) : fsv('path', { d, fill: 'none', stroke: line, 'stroke-width': 2.5 }));
+    } else if (it.shape === 'toilet') {
+      kids.push(fsv('rect', { width: w, height: hh, rx: 5, fill: line }), fsv('text', { x: w / 2, y: hh / 2, 'text-anchor': 'middle', 'dominant-baseline': 'central', fill: '#fff', 'font-size': Math.min(w, hh) * 0.4, 'font-weight': 700, text: 'WC' }));
+    }
+    const label = it.shape === 'text' ? (it.label || '文字') : it.label;
+    if (label) kids.push(fsv('text', { x: w / 2, y: hh / 2, 'text-anchor': 'middle', 'dominant-baseline': 'central', fill: it.shape === 'text' ? '#374151' : '#1f2328', 'font-size': 13, text: label }));
+    return fsv('g', { transform: it.rot ? 'rotate(' + it.rot + ' ' + w / 2 + ' ' + hh / 2 + ')' : null }, kids);
+  }
+  // テーブル（左上を0,0として描く）。いすは定員の数だけ、長い辺に並べる
+  function tableBody(it, t, o) {
+    o = o || {};
+    const w = it.w * CELL, hh = it.h * CELL, kids = [];
+    const n = Math.min(t ? t.cap : 2, 12), chair = o.chair || '#c9ccd1';
+    if (it.shape === 'round') {
+      for (let i = 0; i < n; i++) {
+        const a = (Math.PI * 2 * i) / n - Math.PI / 2;
+        kids.push(fsv('circle', { cx: w / 2 + Math.cos(a) * (w / 2 + 3), cy: hh / 2 + Math.sin(a) * (hh / 2 + 3), r: 4, fill: chair }));
+      }
+      kids.push(fsv('ellipse', { cx: w / 2, cy: hh / 2, rx: w / 2 - 2, ry: hh / 2 - 2, fill: o.fill || '#fff', stroke: o.stroke || '#9ca3af', 'stroke-width': o.sw || 1.5 }));
+    } else {
+      const horiz = w >= hh, len = horiz ? w : hh;
+      const a = Math.ceil(n / 2), b = Math.floor(n / 2);
+      const side = (cnt, far) => { for (let i = 0; i < cnt; i++) {
+        const c = (len * (i + 0.5)) / cnt, cw = Math.min(14, len / cnt - 4);
+        kids.push(horiz ? fsv('rect', { x: c - cw / 2, y: far ? hh - 1 : -4, width: cw, height: 5, rx: 2, fill: chair }) : fsv('rect', { x: far ? w - 1 : -4, y: c - cw / 2, width: 5, height: cw, rx: 2, fill: chair }));
+      } };
+      side(a, false); side(b, true);
+      kids.push(fsv('rect', { x: 1, y: 1, width: w - 2, height: hh - 2, rx: 4, fill: o.fill || '#fff', stroke: o.stroke || '#9ca3af', 'stroke-width': o.sw || 1.5 }));
+    }
+    const lines = o.lines || [];
+    lines.forEach((ln, i) => kids.push(fsv('text', { x: w / 2, y: hh / 2 + (i - (lines.length - 1) / 2) * 16, 'text-anchor': 'middle', 'dominant-baseline': 'central', fill: ln.color || '#1f2328', 'font-size': ln.size || 14, 'font-weight': ln.bold ? 700 : 400, text: ln.text })));
+    kids.push(fsv('text', { x: w / 2, y: hh + 15, 'text-anchor': 'middle', fill: '#374151', 'font-size': 13, 'font-weight': 700, text: t ? t.name : '？' }));
+    return fsv('g', null, kids);
+  }
+  function floorSvg(f, extraH) {
+    return fsv('svg', { class: 'fl-svg', viewBox: '0 0 ' + f.w * CELL + ' ' + (f.h * CELL + (extraH || 0)), preserveAspectRatio: 'xMidYMin meet', role: 'img', 'aria-label': f.name + 'のフロア図' });
+  }
+
+  // 台帳の「フロア図」：決めた時刻に使っている席・次の予約を、図の上に出す
   $('#floor-time').addEventListener('change', (e) => { S.floorTime = e.target.value; renderFloor(); });
   function renderFloor() {
     const st = S.boot.settings, sel = $('#floor-time');
     const o0 = toMin(st.open), o1 = toMin(st.close);
     if (!S.floorTime || S.floorDate !== S.date) {
       const now = new Date(), nm = now.getHours() * 60 + now.getMinutes();
-      S.floorTime = toTime(S.date === S.today && nm >= o0 && nm < o1 ? Math.floor(nm / 30) * 30 : (o0 <= 1080 && 1080 < o1 ? 1080 : o0)); S.floorDate = S.date;
+      S.floorTime = toTime(S.date === S.today && nm >= o0 && nm < o1 ? Math.floor(nm / 15) * 15 : (o0 <= 1080 && 1080 < o1 ? 1080 : o0)); S.floorDate = S.date;
     }
     sel.replaceChildren();
-    for (let m = Math.floor(o0 / 30) * 30; m < o1; m += 30) sel.append(h('option', { value: toTime(m), text: toTime(m) }));
+    const times = [];
+    for (let m = Math.floor(o0 / 15) * 15; m < o1; m += 15) times.push(toTime(m));
+    if (!times.includes(S.floorTime)) times.push(S.floorTime);
+    times.sort().forEach((x) => sel.append(h('option', { value: x, text: x })));
     sel.value = S.floorTime;
     const tm = toMin(S.floorTime), act = S.day.filter((r) => ACTIVE.has(r.status));
+    const tById = new Map(S.boot.tables.map((t) => [t.id, t]));
+    const state = (t) => {
+      const mine = act.filter((r) => r.tableIds.includes(t.id)).sort((a, b) => a.time.localeCompare(b.time));
+      return { now: mine.find((r) => toMin(r.time) <= tm && tm < toMin(r.time) + r.stayMin), next: mine.find((r) => toMin(r.time) > tm) };
+    };
+    const tapTable = (t, x) => (x.now ? openReservation(x.now) : openForm(null, { date: S.date, time: S.floorTime, tableIds: [t.id] }));
     const box = $('#floor'); box.replaceChildren();
+    const floors = S.boot.floors || [];
     let used = 0;
-    for (const area of [...new Set(S.boot.tables.map((t) => t.area))]) {
-      const tiles = h('div', { class: 'tiles' });
-      for (const t of S.boot.tables.filter((x) => x.area === area)) {
-        const mine = act.filter((r) => r.tableIds.includes(t.id)).sort((a, b) => a.time.localeCompare(b.time));
-        const now = mine.find((r) => toMin(r.time) <= tm && tm < toMin(r.time) + r.stayMin);
-        const next = mine.find((r) => toMin(r.time) > tm);
-        if (now) used++;
-        tiles.append(h('div', { class: 'tile ' + (now ? now.status : 'free'), onclick: () => (now ? openReservation(now) : openForm(null, { date: S.date, time: S.floorTime, tableIds: [t.id] })) },
-          h('div', { class: 'tt' }, h('span', { text: smokeIcon(t) + ' ' + t.name }), h('small', { text: capText(t) })),
-          h('div', { class: 'who2', text: now ? sama(now.customer) : '空き' }),
-          now ? h('div', { class: 'sub', text: now.time + '-' + toTime(toMin(now.time) + now.stayMin) + '・' + guestsText(now) }) : null,
-          next ? h('div', { class: 'sub', text: '次：' + next.time + ' ' + sama(next.customer) }) : null));
-      }
-      box.append(h('div', null, h('div', { class: 'area-h', text: area || 'エリアなし' }), tiles));
-    }
+    for (const t of S.boot.tables) if (state(t).now) used++;
     $('#floor-note').textContent = S.floorTime + ' の時点：' + used + ' / ' + S.boot.tables.length + ' テーブルが使用中';
+
+    const tiles = (list) => h('div', { class: 'tiles' }, list.map((t) => {
+      const x = state(t);
+      return h('div', { class: 'tile ' + (x.now ? x.now.status : 'free'), onclick: () => tapTable(t, x) },
+        h('div', { class: 'tt' }, h('span', { text: smokeIcon(t) + ' ' + t.name }), h('small', { text: capText(t) })),
+        h('div', { class: 'who2', text: x.now ? sama(x.now.customer) : '空き' }),
+        x.now ? h('div', { class: 'sub', text: x.now.time + '-' + toTime(toMin(x.now.time) + x.now.stayMin) + '・' + guestsText(x.now) }) : null,
+        x.next ? h('div', { class: 'sub', text: '次：' + x.next.time + ' ' + sama(x.next.customer) }) : null);
+    }));
+    const editBtn = h('button', { type: 'button', text: floors.length ? 'フロア図を編集' : 'フロア図を作る', onclick: () => openFloorEditor() });
+    if (!floors.length) {
+      box.append(h('div', { class: 'fl-empty' }, h('span', { text: 'お店を上から見た図（フロア図）はまだありません。作ると、ここに席の図が出ます。' }), editBtn));
+      for (const area of [...new Set(S.boot.tables.map((t) => t.area))]) box.append(h('div', null, h('div', { class: 'area-h', text: area || 'エリアなし' }), tiles(S.boot.tables.filter((x) => x.area === area))));
+      return;
+    }
+    if (S.floorIdx == null || S.floorIdx >= floors.length) S.floorIdx = 0;
+    const f = floors[S.floorIdx];
+    const tabs = floors.length > 1 ? h('div', { class: 'seg fl-tabs' }, floors.map((x, i) => h('button', { type: 'button', class: i === S.floorIdx ? 'on' : '', text: x.name, onclick: () => { S.floorIdx = i; renderFloor(); } }))) : null;
+    const pickIds = new Set((act.find((r) => r.id === S.floorPick) || { tableIds: [] }).tableIds);
+    const svg = floorSvg(f, 20);
+    // 置いたものがある範囲だけを大きく見せる（図の余白を切る）
+    if (f.items.length) {
+      const x0 = Math.max(0, Math.min(...f.items.map((it) => it.x)) - 1), y0 = Math.max(0, Math.min(...f.items.map((it) => it.y)) - 1);
+      const x1 = Math.min(f.w, Math.max(...f.items.map((it) => it.x + it.w)) + 1), y1 = Math.min(f.h, Math.max(...f.items.map((it) => it.y + it.h)) + 1);
+      svg.setAttribute('viewBox', x0 * CELL + ' ' + y0 * CELL + ' ' + (x1 - x0) * CELL + ' ' + ((y1 - y0) * CELL + 20));
+    }
+    for (const it of f.items) {
+      if (it.kind === 'shape') { svg.append(fsv('g', { transform: 'translate(' + it.x * CELL + ',' + it.y * CELL + ')' }, shapeBody(it))); continue; }
+      const t = tById.get(it.tableId);
+      if (!t) continue;
+      const x = state(t), r = x.now;
+      const o = {};
+      if (r) {
+        o.fill = r.status === 'seated' ? '#15803d' : '#6b6560'; o.stroke = o.fill; o.chair = '#8a837b';
+        o.lines = [{ text: '〜' + toTime(toMin(r.time) + r.stayMin), color: '#fff', bold: true }, { text: r.guests + '名', color: '#fff', size: 12 }];
+      } else if (x.next) o.lines = [{ text: '● ' + x.next.time, color: '#c2410c', bold: true }];
+      if (pickIds.has(t.id)) { o.stroke = '#1d6fd8'; o.sw = 4; }
+      svg.append(fsv('g', { class: 'fl-tbl', transform: 'translate(' + it.x * CELL + ',' + it.y * CELL + ')', onclick: () => tapTable(t, x) }, fsv('title', { text: t.name + '（' + capText(t) + '）' + (r ? '：' + sama(r.customer) : x.next ? '：次 ' + x.next.time : '：空き') }), tableBody(it, t, o)));
+    }
+    const placed = new Set(floors.flatMap((x) => x.items.filter((it) => it.kind === 'table').map((it) => it.tableId)));
+    const rest = S.boot.tables.filter((t) => !placed.has(t.id));
+    // 右側：この日の予約（時刻順）。押すと、その予約の席が青くなり、中身が開く
+    const side = h('div', { class: 'fl-side' }, h('div', { class: 'fl-side-h', text: 'この日の予約 ' + act.length + '件' }),
+      act.length ? act.slice().sort((a, b) => a.time.localeCompare(b.time)).map((r) => h('button', { type: 'button', class: 'fl-res' + (r.id === S.floorPick ? ' on' : '') + (toMin(r.time) <= tm && tm < toMin(r.time) + r.stayMin ? ' now' : ''), onclick: () => { S.floorPick = r.id; renderFloor(); openReservation(r); } },
+        h('div', { class: 'fl-res-t', text: r.time + ' - ' + guestsText(r) }), h('div', { class: 'fl-res-n', text: sama(r.customer) }),
+        h('div', { class: 'fl-res-s', text: r.tableIds.map((id) => (tById.get(id) || {}).name).filter(Boolean).join('、') || 'ウェイティング（席なし）' }))) : h('div', { class: 'muted', text: '予約はありません' }));
+    box.append(h('div', { class: 'fl-top' }, tabs, h('span', { class: 'sep' }), h('span', { class: 'fl-legend' }, h('i', { class: 'lg seated' }), 'ご来店中 ', h('i', { class: 'lg booked' }), 'ご予約の時間 ', h('i', { class: 'lg next' }), '次の予約'), editBtn),
+      h('div', { class: 'fl-main' }, h('div', { class: 'fl-map' }, svg), side),
+      rest.length ? h('div', null, h('div', { class: 'area-h', text: 'フロア図に置いていないテーブル' }), tiles(rest)) : '');
+  }
+
+  // ---------- フロア図の編集（設定） ----------
+  // ドラッグで動かし、右下の四角で大きさを変える。右の一覧からテーブルや図形を足す
+  async function openFloorEditor() {
+    S.boot = await api('GET', '/bootstrap');
+    const E = { floors: JSON.parse(JSON.stringify(S.boot.floors || [])), fi: 0, sel: null, tab: 'table', dirty: false };
+    if (!E.floors.length) E.floors.push({ id: '', name: 'メインフロア', w: 56, h: 36, items: [] });
+    const tById = () => new Map(S.boot.tables.map((t) => [t.id, t]));
+    const F = () => E.floors[E.fi];
+    const uid = () => 'f_' + Math.random().toString(36).slice(2, 10);
+    const ov = h('div', { class: 'fe', role: 'dialog', 'aria-label': 'フロア図の編集' });
+    document.body.append(ov);
+    const close = async () => {
+      if (E.dirty && !(await ask('保存していない変更があります', '保存せずに閉じますか？', { ok: '保存せずに閉じる', cancel: '編集に戻る' }))) return;
+      document.removeEventListener('keydown', onKey);
+      ov.remove();
+      if (S.view === 'ledger') renderDayViews(); else if (S.view === 'settings') renderSettings().catch(fail);
+    };
+    const save = async () => {
+      try {
+        S.boot = await api('PUT', '/settings', { floors: E.floors });
+        E.floors = JSON.parse(JSON.stringify(S.boot.floors)); E.dirty = false;
+        if (E.sel && !F().items.some((x) => x.id === E.sel)) E.sel = null;
+        toast('フロア図を保存しました'); draw();
+      } catch (err) { fail(err); }
+    };
+    const touch = () => { E.dirty = true; };
+    // 空いている場所を左上から探す
+    const freeSpot = (w, hh) => {
+      const f = F(), hit = (x, y) => f.items.some((it) => x < it.x + it.w + 1 && x + w + 1 > it.x && y < it.y + it.h + 2 && y + hh + 2 > it.y);
+      for (let y = 1; y + hh < f.h; y++) for (let x = 1; x + w < f.w; x++) if (!hit(x, y)) return { x, y };
+      return { x: 1, y: 1 };
+    };
+    const addTable = (t) => {
+      const sz = C.tableSize(t.cap), p = freeSpot(sz.w, sz.h);
+      const it = { id: uid(), kind: 'table', tableId: t.id, shape: 'rect', x: p.x, y: p.y, w: sz.w, h: sz.h };
+      F().items.push(it); E.sel = it.id; touch(); draw();
+    };
+    const addShape = (shape) => {
+      const d = SHAPES.find((x) => x[0] === shape), p = freeSpot(d[2], d[3]);
+      const it = { id: uid(), kind: 'shape', shape, x: p.x, y: p.y, w: d[2], h: d[3], rot: 0, label: shape === 'text' ? '入口' : '' };
+      F().items.push(it); E.sel = it.id; touch(); draw();
+    };
+    // まだ置いていないテーブルを、エリアごとにまとめて並べる
+    const placeAll = () => {
+      const f = F(), on = new Set(E.floors.flatMap((x) => x.items.filter((it) => it.kind === 'table').map((it) => it.tableId)));
+      const rest = S.boot.tables.filter((t) => !on.has(t.id));
+      if (!rest.length) { toast('置いていないテーブルはありません'); return; }
+      for (const area of [...new Set(rest.map((t) => t.area))]) {
+        const list = rest.filter((t) => t.area === area);
+        if (area) {
+          const p = freeSpot(Math.max(4, area.length), 1);
+          f.items.push({ id: uid(), kind: 'shape', shape: 'text', x: p.x, y: p.y, w: Math.max(4, area.length), h: 1, rot: 0, label: area });
+        }
+        for (const t of list) addTableQuiet(t);
+      }
+      touch(); draw();
+    };
+    const addTableQuiet = (t) => { const sz = C.tableSize(t.cap), p = freeSpot(sz.w, sz.h); F().items.push({ id: uid(), kind: 'table', tableId: t.id, shape: 'rect', x: p.x, y: p.y, w: sz.w, h: sz.h }); };
+    const removeSel = () => { if (!E.sel) return; F().items = F().items.filter((x) => x.id !== E.sel); E.sel = null; touch(); draw(); };
+    const selItem = () => F().items.find((x) => x.id === E.sel) || null;
+    const clampIt = (it) => { const f = F(); it.w = Math.max(1, Math.min(f.w, it.w)); it.h = Math.max(1, Math.min(f.h, it.h)); it.x = Math.max(0, Math.min(f.w - it.w, it.x)); it.y = Math.max(0, Math.min(f.h - it.h, it.y)); };
+    const onKey = (e) => {
+      if (!document.body.contains(ov) || /^(INPUT|SELECT|TEXTAREA)$/.test((e.target && e.target.tagName) || '')) return;
+      const it = selItem();
+      if (!it) return;
+      const mv = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+      if (mv) { e.preventDefault(); it.x += mv[0]; it.y += mv[1]; clampIt(it); touch(); draw(); }
+      else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); removeSel(); }
+    };
+    document.addEventListener('keydown', onKey);
+
+    // 図の上でのドラッグ（動かす・大きさを変える）。指でもペンでもマウスでも動く
+    let drag = null;
+    const pt = (svg, e) => { const p = svg.createSVGPoint(); p.x = e.clientX; p.y = e.clientY; const q = p.matrixTransform(svg.getScreenCTM().inverse()); return { x: q.x / CELL, y: q.y / CELL }; };
+    const itemG = (it, ts) => {
+      const t = it.kind === 'table' ? ts.get(it.tableId) : null;
+      const body = it.kind === 'table' ? tableBody(it, t, { fill: it.id === E.sel ? '#e8f1fd' : '#fff' }) : shapeBody(it);
+      const g = fsv('g', { class: 'fe-it' + (it.id === E.sel ? ' on' : ''), transform: 'translate(' + it.x * CELL + ',' + it.y * CELL + ')', 'data-id': it.id }, body);
+      if (it.id === E.sel) {
+        g.append(fsv('rect', { class: 'fe-selbox', x: -3, y: -3, width: it.w * CELL + 6, height: it.h * CELL + 6, rx: 4 }));
+        g.append(fsv('rect', { class: 'fe-handle', x: it.w * CELL - 7, y: it.h * CELL - 7, width: 16, height: 16, rx: 3, 'data-handle': '1' }));
+      }
+      return g;
+    };
+    const canvas = () => {
+      const f = F(), ts = tById();
+      const svg = floorSvg(f, 20);
+      svg.classList.add('fe-svg');
+      svg.append(fsv('defs', null, fsv('pattern', { id: 'fe-grid', width: CELL, height: CELL, patternUnits: 'userSpaceOnUse' }, fsv('path', { d: 'M' + CELL + ',0 L0,0 0,' + CELL, fill: 'none', stroke: '#e5e7eb', 'stroke-width': 1 }))));
+      svg.append(fsv('rect', { class: 'fe-bg', width: f.w * CELL, height: f.h * CELL, fill: 'url(#fe-grid)', stroke: '#cbd5e1' }));
+      for (const it of f.items) svg.append(itemG(it, ts));
+      svg.addEventListener('pointerdown', (e) => {
+        const g = e.target.closest('.fe-it');
+        if (!g) { if (E.sel) { E.sel = null; draw(); } return; }
+        const it = F().items.find((x) => x.id === g.dataset.id);
+        if (!it) return;
+        e.preventDefault();
+        const p = pt(svg, e);
+        drag = { id: it.id, mode: e.target.dataset.handle ? 'size' : 'move', sx: p.x, sy: p.y, ox: it.x, oy: it.y, ow: it.w, oh: it.h, moved: false };
+        if (E.sel !== it.id) { E.sel = it.id; drawSide(); }
+        svg.setPointerCapture(e.pointerId);
+        redrawItem(svg, it);
+      });
+      svg.addEventListener('pointermove', (e) => {
+        if (!drag) return;
+        const it = F().items.find((x) => x.id === drag.id);
+        if (!it) return;
+        const p = pt(svg, e), dx = Math.round(p.x - drag.sx), dy = Math.round(p.y - drag.sy);
+        if (drag.mode === 'move') { it.x = drag.ox + dx; it.y = drag.oy + dy; } else { it.w = drag.ow + dx; it.h = drag.oh + dy; }
+        clampIt(it);
+        if (it.x !== drag.ox || it.y !== drag.oy || it.w !== drag.ow || it.h !== drag.oh) drag.moved = true;
+        redrawItem(svg, it);
+      });
+      const end = () => { if (drag) { if (drag.moved) touch(); drag = null; drawSide(); } };
+      svg.addEventListener('pointerup', end); svg.addEventListener('pointercancel', end);
+      return svg;
+    };
+    const redrawItem = (svg, it) => {
+      const old = $$('.fe-it', svg).find((g) => g.dataset.id === it.id);
+      const nu = itemG(it, tById());
+      if (old) old.remove();
+      svg.append(nu);
+      // 選んだものは上に出す
+      for (const g of $$('.fe-it', svg)) if (g.dataset.id !== E.sel && g.classList.contains('on')) g.replaceWith(itemG(F().items.find((x) => x.id === g.dataset.id), tById()));
+    };
+
+    const head = h('div', { class: 'fe-head' });
+    const bar = h('div', { class: 'fe-bar' });
+    const selBar = h('div', { class: 'fe-selbar' });
+    const map = h('div', { class: 'fe-map' });
+    const pal = h('div', { class: 'fe-pal' });
+    ov.append(head, bar, h('div', { class: 'fe-body' }, h('div', { class: 'fe-left' }, selBar, map), pal));
+    head.append(h('button', { type: 'button', class: 'link', text: '閉じる', onclick: close }), h('b', { text: 'フロア図の編集' }), h('button', { type: 'button', class: 'primary', text: '保存', onclick: save }));
+
+    const num = (v, lo, hi, on, label) => { const el = h('input', { type: 'number', min: lo, max: hi, value: v, class: 'fe-num', 'aria-label': label }); el.addEventListener('change', () => on(Math.round(+el.value) || lo)); return el; };
+    const drawBar = () => {
+      const f = F();
+      bar.replaceChildren(
+        h('div', { class: 'seg' }, E.floors.map((x, i) => h('button', { type: 'button', class: i === E.fi ? 'on' : '', text: x.name, onclick: () => { E.fi = i; E.sel = null; draw(); } })),
+          h('button', { type: 'button', text: '＋', 'aria-label': 'フロアを足す', onclick: async () => {
+            if (E.floors.length >= 10) { toast('フロアは10までです', true); return; }
+            const name = await ask('新しいフロアの名前', '', { input: '2階', ok: '足す' });
+            if (name == null || !name.trim()) return;
+            E.floors.push({ id: '', name: name.trim().slice(0, 20), w: f.w, h: f.h, items: [] }); E.fi = E.floors.length - 1; E.sel = null; touch(); draw();
+          } })),
+        h('button', { type: 'button', text: '名前を変える', onclick: async () => { const name = await ask('フロアの名前', '', { input: f.name, ok: '変える' }); if (name != null && name.trim()) { f.name = name.trim().slice(0, 20); touch(); draw(); } } }),
+        h('label', { class: 'fe-size' }, '広さ 横', num(f.w, 10, 120, (v) => { f.w = Math.max(10, Math.min(120, v)); f.items.forEach(clampIt); touch(); draw(); }, '横のマス'), 'マス × 縦', num(f.h, 10, 120, (v) => { f.h = Math.max(10, Math.min(120, v)); f.items.forEach(clampIt); touch(); draw(); }, '縦のマス'), 'マス'),
+        h('span', { class: 'sep' }),
+        E.floors.length > 1 ? h('button', { type: 'button', class: 'danger-link', text: 'このフロアを消す', onclick: async () => {
+          if (!(await ask('「' + f.name + '」を消しますか？', 'このフロアに置いたテーブルと図形の配置が消えます（テーブルの設定と予約は消えません）。保存するまでは元に戻せます。', { ok: '消す' }))) return;
+          E.floors.splice(E.fi, 1); E.fi = 0; E.sel = null; touch(); draw();
+        } }) : '');
+    };
+    const drawSel = () => {
+      const it = selItem();
+      if (!it) { selBar.replaceChildren(h('span', { class: 'muted', text: '図の上のものを押すと選べます。ドラッグで動かし、右下の青い四角で大きさを変えます。矢印キーでも動かせます。' })); return; }
+      const t = it.kind === 'table' ? tById().get(it.tableId) : null;
+      const kids = [h('b', { text: t ? 'テーブル ' + t.name : SHAPE_NAME[it.shape] })];
+      kids.push(h('label', { class: 'fe-size' }, '横', num(it.w, 1, F().w, (v) => { it.w = v; clampIt(it); touch(); draw(); }, '横の大きさ'), '縦', num(it.h, 1, F().h, (v) => { it.h = v; clampIt(it); touch(); draw(); }, '縦の大きさ')));
+      if (it.kind === 'table') {
+        kids.push(h('button', { type: 'button', text: '縦横を入れかえる', onclick: () => { [it.w, it.h] = [it.h, it.w]; clampIt(it); touch(); draw(); } }));
+        kids.push(h('button', { type: 'button', text: it.shape === 'round' ? '四角にする' : '丸にする', onclick: () => { it.shape = it.shape === 'round' ? 'rect' : 'round'; touch(); draw(); } }));
+      } else {
+        kids.push(h('button', { type: 'button', text: '回す（90°）', onclick: () => { it.rot = ((it.rot || 0) + 90) % 360; if (it.shape !== 'arch' && it.shape !== 'archO' && it.shape !== 'tri') { [it.w, it.h] = [it.h, it.w]; it.rot = 0; clampIt(it); } touch(); draw(); } }));
+        const lab = h('input', { value: it.label || '', maxlength: 20, placeholder: '文字（なくてもよい）', class: 'fe-label', 'aria-label': '図形の文字' });
+        lab.addEventListener('change', () => { it.label = lab.value.trim().slice(0, 20); touch(); draw(); });
+        kids.push(lab);
+      }
+      kids.push(h('button', { type: 'button', text: '複製', onclick: () => {
+        if (it.kind === 'table') { toast('テーブルは1つのフロアに1回だけ置けます', true); return; }
+        const c = { ...it, id: uid(), x: it.x + 1, y: it.y + 1 }; clampIt(c); F().items.push(c); E.sel = c.id; touch(); draw();
+      } }), h('button', { type: 'button', class: 'danger-link', text: '図から外す', onclick: removeSel }));
+      selBar.replaceChildren(...kids);
+    };
+    const drawPal = () => {
+      const f = F(), here = new Set(f.items.filter((x) => x.kind === 'table').map((x) => x.tableId));
+      const elsewhere = new Map();
+      E.floors.forEach((x, i) => { if (i !== E.fi) for (const it of x.items) if (it.kind === 'table') elsewhere.set(it.tableId, x.name); });
+      const tabsEl = h('div', { class: 'seg fe-tabs' }, h('button', { type: 'button', class: E.tab === 'table' ? 'on' : '', text: 'テーブル', onclick: () => { E.tab = 'table'; drawPal(); } }), h('button', { type: 'button', class: E.tab === 'design' ? 'on' : '', text: 'デザイン', onclick: () => { E.tab = 'design'; drawPal(); } }));
+      let list;
+      if (E.tab === 'table') {
+        list = [h('button', { type: 'button', class: 'fe-all', text: '置いていないテーブルをまとめて並べる', onclick: placeAll }),
+          h('p', { class: 'hint', text: '押すと図に足します。テーブルを増やす・名前を変えるのは、設定の「テーブル」でできます。' }),
+          ...S.boot.tables.map((t) => {
+            const on = here.has(t.id), other = elsewhere.get(t.id);
+            return h('button', { type: 'button', class: 'fe-pi' + (on ? ' placed' : ''), onclick: () => { if (on) { E.sel = f.items.find((x) => x.tableId === t.id).id; draw(); } else addTable(t); } },
+              h('span', { class: 'fe-pn', text: t.name }), h('span', { class: 'muted', text: capText(t) + (t.area ? '・' + t.area : '') }), h('span', { class: 'fe-ps', text: on ? '配置済み' : other ? other + 'に配置' : '＋ 置く' }));
+          })];
+      } else {
+        list = SHAPES.map(([k, name, w, hh]) => {
+          const icon = fsv('svg', { viewBox: '-2 -2 ' + (w * CELL + 4) + ' ' + (hh * CELL + 4), class: 'fe-icon' }, shapeBody({ shape: k, w, h: hh, rot: 0, label: k === 'text' ? '文字' : '' }));
+          return h('button', { type: 'button', class: 'fe-pi', onclick: () => addShape(k) }, icon, h('span', { class: 'fe-pn', text: name }));
+        });
+      }
+      pal.replaceChildren(tabsEl, h('div', { class: 'fe-list' }, list));
+    };
+    const drawSide = () => { drawSel(); drawPal(); };
+    const draw = () => { drawBar(); drawSide(); map.replaceChildren(canvas()); };
+    draw();
   }
 
   // ---------- 右側の入力欄（新規予約・変更・詳細） ----------
@@ -887,7 +1203,7 @@
     if (P.f.date !== S.date) { S.date = P.f.date; loadDay().catch(fail); }
     $('#panel').hidden = false;
     renderPanel();
-    S.lmode = 'time'; S.floor = false;
+    S.lmode = 'time';
     renderDayViews();
   }
   function openReservation(r) {
@@ -1808,6 +2124,15 @@
   // ---------- 設定 ----------
   // 営業時間：トレタの「基本情報 - 営業時間」と同じ並び（滞在時間・リセットタイム・通常営業・曜日ごと）＋休業日
   const minText = (m) => (m >= 60 ? Math.floor(m / 60) + '時間' + (m % 60 ? m % 60 + '分' : '') : m + '分');
+  // 今日から1年分の祝日（設定画面で見せる）
+  function nextHolidays() {
+    const out = [], end = C.addDays(S.today, 365);
+    for (let d = S.today; d <= end; d = C.addDays(d, 1)) {
+      const n = C.holidayName(d);
+      if (n) out.push(d.slice(5).replace('-', '/') + '（' + WD[parseDate(d).getDay()] + '）' + n);
+    }
+    return out;
+  }
   function hoursPanel(st, save) {
     const H = JSON.parse(JSON.stringify(st.hours || C.defaultHours(st)));
     H.week = H.week || {}; H.closedDates = H.closedDates || [];
@@ -1832,13 +2157,18 @@
       };
       const wdCell = (wd, k) => {
         const w = H.week[wd] || (H.week[wd] = {});
-        const m = w[k] || { mode: 'normal' };
+        // 祝日・祝前日の欄は、何も決めていなければ「曜日のとおり」
+        const special = wd === 'hol' || wd === 'prehol';
+        const m = w[k] || { mode: special ? 'weekday' : 'normal' };
         const label = k === 'lunch' ? 'ランチ' : 'ディナー';
         if (!H[k].on) return pair(k, label, h('span', { class: 'muted', text: 'お休み' }));
-        const sel = h('select', null, [['normal', '通常営業'], ['off', 'お休み'], ['custom', '時間を変える']].map(([v, t]) => h('option', { value: v, text: t })));
+        const modes = [['normal', '通常営業'], ['off', 'お休み'], ['custom', '時間を変える']];
+        if (special) modes.unshift(['weekday', '曜日のとおり']);
+        const sel = h('select', null, modes.map(([v, t]) => h('option', { value: v, text: t })));
         sel.value = m.mode;
         sel.addEventListener('change', () => {
-          if (sel.value === 'normal') delete w[k];
+          if (sel.value === (special ? 'weekday' : 'normal')) delete w[k];
+          else if (sel.value === 'normal') w[k] = { mode: 'normal' };
           else if (sel.value === 'off') w[k] = { mode: 'off' };
           else w[k] = { mode: 'custom', open: H[k].open, close: H[k].close };
           draw();
@@ -1852,9 +2182,12 @@
         line('リセットタイム', '1予約あたりの片付け・準備の時間。新しい予約に入ります', SL.map(([k, l]) => pair(k, l, minSel(H[k].reset || 0, RESET, (x) => { H[k].reset = x; })))),
         line('通常営業', '営業時間をランチ／ディナーごとに決めます。曜日ごとにも変えられます', SL.map(([k]) => normal(k))),
         ...WK.map(([wd, name]) => line(name, null, SL.map(([k]) => wdCell(wd, k)))),
+        line('祝日', '「曜日のとおり」なら、その日の曜日の営業になります。振替休日も祝日に入ります', SL.map(([k]) => wdCell('hol', k))),
+        line('祝前日', '祝日の前の日。「曜日のとおり」なら、その日の曜日の営業になります', SL.map(([k]) => wdCell('prehol', k))),
         line('休業日', '年末年始・臨時休業などの日。その日は全部お休みになります', [
           h('div', { class: 'hm-chips' }, closed.length ? closed.map((d) => h('button', { type: 'button', class: 'hm-chip', text: d.replace(/-/g, '/') + '（' + WD[parseDate(d).getDay()] + '） ×', title: '外す', onclick: () => { H.closedDates = H.closedDates.filter((x) => x !== d); draw(); } })) : h('span', { class: 'muted', text: 'ありません' })),
-          h('div', { class: 'hm-cell' }, dateIn, h('button', { type: 'button', text: '休業日を足す', onclick: () => { if (dateIn.value && !H.closedDates.includes(dateIn.value)) { H.closedDates.push(dateIn.value); draw(); } } }))]));
+          h('div', { class: 'hm-cell' }, dateIn, h('button', { type: 'button', text: '休業日を足す', onclick: () => { if (dateIn.value && !H.closedDates.includes(dateIn.value)) { H.closedDates.push(dateIn.value); draw(); } } }))]),
+        line('これからの祝日', 'この台帳が自動で祝日と分かる日です（今日から1年分）', h('div', { class: 'hm-chips' }, nextHolidays().map((x) => h('span', { class: 'hm-chip hol', text: x })))));
     };
     draw();
     return h('div', { class: 'panel-box' }, h('h3', { text: '営業時間' }),
@@ -1882,6 +2215,11 @@
     });
 
     const hPanel = hoursPanel(st, save);
+    const floors = S.boot.floors || [];
+    const fPanel = h('div', { class: 'panel-box' }, h('h3', { text: 'フロア図（お店を上から見た図）' }),
+      h('p', { class: 'hint', text: 'テーブル・壁・カウンター・トイレなどを、方眼の上に自由に置けます。予約台帳の「フロア図」で、使っている席と次の予約が図の上に出ます。' }),
+      h('p', { text: floors.length ? floors.map((f) => f.name + '（' + f.items.filter((x) => x.kind === 'table').length + 'テーブル）').join('・') : 'まだ作っていません' }),
+      h('div', { class: 'actions' }, h('span', { class: 'sep' }), h('button', { class: 'primary', type: 'button', text: floors.length ? 'フロア図を編集' : 'フロア図を作る', onclick: () => openFloorEditor().catch(fail) })));
 
     const tRows = h('tbody');
     const addTRow = (t) => tRows.append(h('tr', { 'data-id': t.id || '' },
@@ -1934,7 +2272,7 @@
     const freeBox = h('div', { class: 'panel-box' }, h('h3', { text: '自由設定欄' }), h('p', { class: 'hint', text: '予約ごとに選べる項目を、お店で自由に決められます（例：「来店のきっかけ」→ 紹介／チラシ／Instagram）。選択肢を空にすると、予約の入力欄に出ません。' }),
       h('div', { class: 'row' }, h('label', null, '項目の名前', fLabel), h('label', null, '選択肢（1行に1つ）', fOpts)),
       h('div', { class: 'actions' }, h('span', { class: 'sep' }), h('button', { class: 'primary', type: 'button', text: '保存', onclick: () => save({ free: { label: fLabel.value, options: fOpts.value.split('\n').map((x) => x.trim()).filter(Boolean) } }) })));
-    box.append(sform, hPanel, tPanel, kPanel,
+    box.append(sform, hPanel, tPanel, fPanel, kPanel,
       listBox('担当者', 'staff', '予約を確定する時に選ぶスタッフの名前', S.boot.staff, 30),
       listBox('予約タグ', 'resTags', '予約に付ける印（例：ケーキ用意、お誕生日）', S.boot.resTags, 20),
       listBox('お客様属性', 'custAttrs', 'お客様に付ける印（例：VIP、要注意、常連さま）', S.boot.custAttrs, 20), freeBox);
