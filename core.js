@@ -772,17 +772,35 @@
     }
 
     // ---------- お客様 ----------
-    // トレタから取り込んだお客様の「取り込んだ日」。その日までのトレタの予約は、トレタの来店回数に入っている
-    _impDays() {
+    // トレタの来店回数に入っている予約の見分け方を、お客様ごとに作る。
+    // トレタの「ご予約履歴」が全部そろっていれば、その日付の予約だけが入っている（統合した別のお客様の予約は入っていない）。
+    // 履歴がない・足りない時は、取り込んだ日までのトレタの予約が全部入っているとみなす（前からの決まり）
+    _impCover() {
       const out = new Map();
-      for (const c of this.db.customers) for (const im of impsOf(c)) { const d0 = im.day || (im.at || '').slice(0, 10); if (d0 && d0 > (out.get(c.id) || '')) out.set(c.id, d0); }
+      for (const c of this.db.customers) for (const im of impsOf(c)) {
+        const d0 = im.day || (im.at || '').slice(0, 10);
+        if (!d0) continue;
+        let cv = out.get(c.id);
+        if (!cv) { cv = { all: '', days: new Map() }; out.set(c.id, cv); }
+        const came = im.hist ? im.hist.filter((e) => !e.x) : null;
+        if (im.hist && came.length >= (im.visits || 0)) {
+          for (const e of im.hist) if (e.d && e.d <= d0 && (cv.days.get(e.d) || '') < d0) cv.days.set(e.d, d0);
+        } else if (d0 > cv.all) cv.all = d0;
+      }
       return out;
     }
-    // 二重に数えない予約：トレタから取り込んだ過去の予約で、お客様のトレタの来店回数にもう入っているもの
-    _countedInImp(r, days) { return r.src === 'toreta' && r.status !== 'booked' && !!r.customerId && r.date <= (days.get(r.customerId) || ''); }
+    // 二重に数えない予約：トレタから取り込んだ過去の予約で、お客様のトレタの来店回数にもう入っているもの。
+    // 統合の時に「どのトレタの回数にも入っていない」と分かった予約（keepCount）は、いつも数える
+    _countedInImp(r, cover) {
+      if (r.src !== 'toreta' || r.status === 'booked' || !r.customerId || r.keepCount) return false;
+      const cv = cover.get(r.customerId);
+      if (!cv) return false;
+      if (cv.all && r.date <= cv.all) return true;
+      return cv.days.has(r.date);
+    }
     _custStats() {
       if (this._stats) return this._stats;
-      const m = new Map(), impDays = this._impDays();
+      const m = new Map(), impDays = this._impCover();
       for (const r of this.db.reservations) {
         if (!r.customerId) continue;
         let s = m.get(r.customerId);
@@ -1014,6 +1032,13 @@
       if (!others.length || others.some((x) => !x)) throw bad('まとめるお客様が見つかりません', 404);
       const now = new Date().toISOString();
       let moved = 0;
+      // まとめる前に、トレタの予約がどのお客様のトレタの来店回数に入っているかを決めておく。
+      // どの回数にも入っていない予約は、まとめた後もいつも数える（来店回数が減らないように）
+      const cover = this._impCover(), all = new Set([keep.id, ...ids]);
+      for (const r of this.db.reservations) {
+        if (!all.has(r.customerId) || r.src !== 'toreta' || r.status === 'booked' || r.keepCount) continue;
+        if (!this._countedInImp(r, cover)) r.keepCount = true;
+      }
       let imps = impsOf(keep);
       for (const o of others) {
         for (const r of this.db.reservations) if (r.customerId === o.id) { r.customerId = keep.id; r.updatedAt = now; moved++; }
@@ -1689,7 +1714,7 @@
     // 来店した予約が、そのお客様の何回目の来店か（トレタから取り込んだ回数のあとに数える）
     _visitOrder() {
       const per = new Map(), out = new Map();
-      const impDays = this._impDays();
+      const impDays = this._impCover();
       // トレタから取り込んだ過去の来店（トレタの来店回数に入っている分）にも番号を付ける。
       // いちばん新しい来店が「トレタの来店回数」回目、その前が1つ少ない回、…と、新しいほうから数える
       const pastBy = new Map();
