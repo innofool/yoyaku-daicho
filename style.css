@@ -420,3 +420,9 @@ hr.thin { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .fe-icon { width: 40px; height: 40px; }
 .danger-link { color: var(--danger); }
 @media (max-width: 760px) { .fe-body { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) 38vh; } .fe-pal { border-left: none; border-top: 1px solid var(--line); } }
+
+/* お客様の詳細：名前で探して統合 */
+.ms summary { cursor: pointer; font-weight: 700; }
+.ms[open] summary { margin-bottom: 8px; }
+.ms-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+.ms-q { flex: 1; min-width: 200px; }

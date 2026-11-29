@@ -1596,6 +1596,36 @@
           } }))));
     });
   }
+  // お客様の詳細から、名前・ふりがな・電話番号でほかのお客様を探して、こちらに統合する
+  function mergeSearchCard(c) {
+    const q = h('input', { type: 'search', placeholder: 'お名前・ふりがな・電話番号で探す', 'aria-label': '統合するお客様を探す', autocomplete: 'off', class: 'ms-q' });
+    const hidden = h('input', { type: 'checkbox' });
+    const out = h('div', { class: 'ms-out' });
+    let timer = null, seq = 0;
+    const run = async () => {
+      const text = q.value.trim(), my = ++seq;
+      if (text.length < 1) { out.replaceChildren(); return; }
+      const get = (hid) => api('GET', '/customers?' + qs({ limit: 30, q: text, sort: 'kana', hidden: hid ? 1 : '' }));
+      const lists = await Promise.all([get(false), hidden.checked ? get(true) : Promise.resolve({ customers: [] })]);
+      if (my !== seq) return; // 打っている途中の古い結果は使わない
+      const list = [...lists[0].customers, ...lists[1].customers].filter((o) => o.id !== c.id);
+      if (!list.length) { out.replaceChildren(h('p', { class: 'muted', text: '見つかりません' })); return; }
+      out.replaceChildren(h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' }, h('tbody', null, list.slice(0, 30).map((o) => h('tr', null,
+        h('td', null, h('b', { text: custLabel(o) }), o.hidden ? h('span', { class: 'badge', text: '非表示' }) : null, ' ', originBadge(o), h('div', { class: 'muted', text: custLine(o) })),
+        h('td', { style: 'white-space:nowrap;text-align:right' },
+          h('button', { type: 'button', class: 'blue', text: 'この方をこちらに統合', onclick: () => mergeFlow(c, [o]).then((ok) => ok && renderCustomers()).catch(fail) }))))))),
+      list.length > 30 ? h('p', { class: 'muted', text: '多いので30人まで出しています。もっと詳しく入れてください。' }) : '');
+    };
+    const later = () => { clearTimeout(timer); timer = setTimeout(() => run().catch(fail), 250); };
+    q.addEventListener('input', later);
+    q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); clearTimeout(timer); run().catch(fail); } });
+    hidden.addEventListener('change', later);
+    return h('details', { class: 'card ms', style: 'max-width:760px;margin-bottom:12px' },
+      h('summary', { text: 'ほかのお客様をこちらに統合する（名前で探す）' }),
+      h('p', { class: 'hint', text: '同じ方が2人に分かれている時に使います。探して「この方をこちらに統合」を押すと、その方の予約の記録と来店回数を、いま開いている ' + custLabel(c) + ' にまとめます。' }),
+      h('div', { class: 'ms-bar' }, q, h('label', { class: 'chk' }, hidden, '非表示のお客様も探す')),
+      out);
+  }
   async function renderCustForm(id) {
     const box = $('#c-form'); box.replaceChildren();
     let c = null, history = [], imported = null, similar = [];
@@ -1658,6 +1688,7 @@
             h('button', { type: 'button', text: '別の方', onclick: () => notSameFlow([c, o]).then((ok) => ok && renderCustomers()).catch(fail) }), ' ',
             h('button', { type: 'button', class: 'blue', text: 'この方をこちらに統合', onclick: () => mergeFlow(c, [o]).then((ok) => ok && renderCustomers()).catch(fail) })))))))));
     }
+    if (c) box.append(mergeSearchCard(c));
     box.append(form);
     if (c) {
       box.append(h('div', { class: 'card', style: 'max-width:760px;margin-top:12px' }, h('h3', { text: '来店の履歴（来店 ' + c.visits + '回・予約取消 ' + c.cancels + '回・No Show ' + c.noshows + '回）' }),
