@@ -966,7 +966,7 @@
         h('button', { class: 'circle-btn', text: '⌕', 'aria-label': 'お名前で探す', onclick: () => findCust((f.lastKana + f.firstKana) || (f.lastName + f.firstName)) })),
         h('div', { class: 'two' }, bind('lastName', h('input', { placeholder: '姓' })), bind('firstName', h('input', { placeholder: '名' })))),
       h('div', { class: 'hits', id: 'pn-hits' }),
-      nameMissing ? h('div', { class: 'red', text: '携帯番号かお名前を入力してください' }) : null);
+      nameMissing ? h('div', { class: 'red', text: '携帯番号かお名前を入力してください' }) : ''); // append に null を渡すと「null」と出るので空の文字にする
     renderHits();
     // 詳細情報
     const courseRows = h('div');
@@ -1024,16 +1024,57 @@
     const f = P.f; box.replaceChildren();
     if (String(f.phone).replace(/\D/g, '') === C.WALKIN) box.append(h('div', { class: 'hint', text: 'ウォークイン（お名前を入れなければ、お客様は登録しません）' }));
     if (f.customer) {
-      const c = f.customer;
-      box.append(h('div', { class: 'hit linked' }, h('b', { text: sama(c) }), h('span', { text: '来店' + c.visits + '回' + (c.last ? '・前回 ' + c.last : '') }),
-        c.allergy ? h('span', { class: 'err', text: '⚠' + c.allergy }) : null, c.cancels || c.noshows ? h('span', { class: 'err', text: '取消' + c.cancels + '・No Show' + c.noshows }) : null,
-        h('button', { text: '別の方にする', onclick: () => { f.customer = null; renderPanel(); } })));
+      box.append(custCard(f.customer, true, h('button', { text: '別の方にする', onclick: () => { f.customer = null; renderPanel(); } })));
       return;
     }
     for (const c of f.hits) {
-      box.append(h('div', { class: 'hit' }, h('b', { text: sama(c) }), h('span', { text: c.phone }), h('span', { text: '来店' + c.visits + '回' }), c.allergy ? h('span', { class: 'err', text: '⚠' + c.allergy }) : null,
-        h('button', { class: 'blue', text: 'この方', onclick: () => { Object.assign(f, { customer: c, phone: c.phone, phone2: c.phone2, lastName: c.lastName, firstName: c.firstName, lastKana: c.lastKana, firstKana: c.firstKana, company: c.company }); f.hits = []; renderPanel(); } })));
+      box.append(custCard(c, false, h('button', { class: 'blue', text: 'この方', onclick: () => { Object.assign(f, { customer: c, phone: c.phone, phone2: c.phone2, lastName: c.lastName, firstName: c.firstName, lastKana: c.lastKana, firstKana: c.firstKana, company: c.company }); f.hits = []; renderPanel(); } })));
     }
+  }
+  // トレタの「ご予約履歴」を、新しい順に「何回目・日時・店名・状態」で並べる
+  function toretaHistory(im) {
+    const day = im.day || (im.at || '').slice(0, 10);
+    const rows = im.hist.slice().reverse();
+    const visited = rows.filter((e) => !e.x && e.d <= day).length;
+    let n = im.visits; // いちばん新しい来店が「来店回数」回目。履歴が一部だけの時も、新しいほうから数える
+    const out = rows.map((e) => {
+      let no = '', st = 'ご来店', cls = '';
+      if (e.x === 'cancel') { st = '取消'; cls = 'muted'; }
+      else if (e.x === 'noshow') { st = 'No Show'; cls = 'err'; }
+      else if (e.d > day) { st = '予定（取り込んだ時点）'; cls = 'muted'; }
+      else { no = n + '回目'; n--; }
+      return h('tr', { class: cls }, h('td', { text: no }), h('td', { text: dShort(e.d + (e.t ? ' ' + e.t : '')) }), h('td', { text: e.s || im.shop || '' }), h('td', { text: st }));
+    });
+    return h('div', null,
+      h('p', { text: 'ご予約履歴 ' + im.hist.length + '件（うちご来店 ' + visited + '件）' + (visited < im.visits ? '。履歴に載っていない古い来店が ' + (im.visits - visited) + '回あります' : '') }),
+      h('div', { class: 'table-wrap', style: 'max-height:420px;overflow:auto' }, h('table', { class: 'tbl' },
+        h('thead', null, h('tr', null, ['回目', 'ご来店日時', '店名', '状態'].map((x) => h('th', { text: x })))),
+        h('tbody', null, out))));
+  }
+  // 電話の時にすぐ話せるよう、お客様の来店の様子をまとめて出す
+  // 日付（時刻つきでもよい：「2025-06-14 18:00」）を短く出す。今年なら年を省く
+  function dShort(d) {
+    if (!d) return '';
+    const day = d.slice(0, 10), t = d.slice(11, 16);
+    return (day.slice(0, 4) === S.today.slice(0, 4) ? mdw(day) : day.slice(0, 4) + '年' + mdw(day)) + (t ? ' ' + t : '');
+  }
+  function custCard(c, linked, btn) {
+    const nth = c.visits + 1;
+    const line = (label, text, cls) => (text ? h('div', { class: 'cc-line' + (cls ? ' ' + cls : '') }, h('span', { class: 'cc-l', text: label }), h('span', { text })) : null);
+    const rc = c.recent || [];
+    const lastAt = rc[0] && rc[0].slice(0, 10) === c.last ? rc[0] : c.last; // 前回は時刻まで出す
+    const recent = rc.filter((d) => d !== lastAt).slice(0, 3).map(dShort).join('・');
+    const caution = c.tags.some((t) => t === '要注意');
+    return h('div', { class: 'hit cc' + (linked ? ' linked' : '') },
+      h('div', { class: 'cc-head' }, h('b', { class: 'cc-name', text: sama(c) }),
+        isVip(c) ? h('span', { class: 'badge vip', text: 'VIP' }) : null, caution ? h('span', { class: 'badge warn', text: '要注意' }) : null,
+        h('span', { class: 'cc-nth', text: c.visits ? '今回で' + nth + '回目のご来店' : 'はじめてのご来店' }), h('span', { class: 'sep' }), btn),
+      !linked && c.phone ? line('電話', c.phone + (c.phone2 ? ' / ' + c.phone2 : '')) : null,
+      line('前回', lastAt ? dShort(lastAt) : ''), line('その前', recent), line('初来店', c.first ? dShort(c.first) + (c.firstBefore ? 'より前' : '') : ''),
+      line('次の予約', c.next ? dShort(c.next) : ''),
+      line('アレルギー', c.allergy, 'err'), line('好き', c.likes), line('苦手', c.dislikes), line('記念日', [c.birthday ? '誕生日 ' + c.birthday : '', c.anniv, c.anniv2].filter(Boolean).join('・')),
+      line('メモ', c.memo ? (c.memo.length > 80 ? c.memo.slice(0, 80) + '…' : c.memo) : ''),
+      c.cancels || c.noshows ? line('注意', '予約取消 ' + c.cancels + '回・No Show ' + c.noshows + '回', 'err') : null);
   }
   function formBody() {
     const f = P.f;
@@ -1169,8 +1210,8 @@
   }
   async function renderCustForm(id) {
     const box = $('#c-form'); box.replaceChildren();
-    let c = null, history = [];
-    if (id) { const r = await api('GET', '/customers/' + id); c = r.customer; history = r.history; }
+    let c = null, history = [], imported = null;
+    if (id) { const r = await api('GET', '/customers/' + id); c = r.customer; history = r.history; imported = r.imported; }
     const v = (k) => (c ? c[k] || '' : '');
     const inp = (k, ph, type) => h('input', { name: k, value: v(k), placeholder: ph || '', type: type || 'text' });
     let attrs = c ? [...c.tags] : [];
@@ -1185,11 +1226,15 @@
       row('メモ', h('textarea', { name: 'memo', rows: 5, value: v('memo') })),
       row('お客様属性', chipBox),
       row('アレルギー', inp('allergy')),
-      row('記念日', inp('anniv', '例：誕生日 5/3')),
+      row('誕生日', inp('birthday', '例：1980/5/3')),
+      row('記念日', inp('anniv', '例：結婚記念日 6/1'), inp('anniv2', 'その他記念日')),
+      row('好きなもの', inp('likes')), row('嫌いなもの', inp('dislikes')),
+      row('関連のあるお客様', inp('related')),
+      row('性別・喫煙・DM', h('div', { class: 'two' }, inp('gender', '性別'), inp('smoking', '喫煙')), inp('dm', 'DM（可・不可）')),
       row('領収書名', inp('receiptName')), row('部署名', inp('dept')), row('役職名', inp('title')),
       row('メールアドレス', inp('email', 'メールアドレス1', 'email'), inp('email2', 'メールアドレス2', 'email')),
       row('Twitter', inp('twitter')), row('Facebook', inp('facebook')),
-      row('勤務先住所', inp('workZip', '郵便番号'), inp('workAddr', '住所')),
+      row('勤務先住所', inp('workZip', '郵便番号'), inp('workAddr', '住所')), row('会社電話番号', inp('workPhone', '', 'tel')),
       row('自宅住所', inp('homeZip', '郵便番号'), inp('homeAddr', '住所')),
       row('特徴', inp('feature')),
       row('', h('label', { class: 'chk' }, h('input', { type: 'checkbox', name: 'hidden', checked: !!(c && c.hidden) }), '非表示にする（ふだんの顧客一覧に出さない）')),
@@ -1208,7 +1253,8 @@
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(form), body = { tags: attrs, hidden: fd.get('hidden') === 'on' };
-      for (const k of ['lastKana', 'firstKana', 'lastName', 'firstName', 'phone', 'phone2', 'company', 'memo', 'allergy', 'anniv', 'receiptName', 'dept', 'title', 'email', 'email2', 'twitter', 'facebook', 'workZip', 'workAddr', 'homeZip', 'homeAddr', 'feature']) body[k] = fd.get(k) || '';
+      for (const k of ['lastKana', 'firstKana', 'lastName', 'firstName', 'phone', 'phone2', 'company', 'memo', 'allergy', 'anniv', 'receiptName', 'dept', 'title', 'email', 'email2', 'twitter', 'facebook', 'workZip', 'workAddr', 'homeZip', 'homeAddr', 'feature',
+        'workPhone', 'birthday', 'anniv2', 'likes', 'dislikes', 'related', 'gender', 'smoking', 'dm']) body[k] = fd.get(k) || '';
       try {
         const r = await api(c ? 'PUT' : 'POST', '/customers' + (c ? '/' + c.id : ''), body);
         toast(c ? '保存しました' : '登録しました'); S.cEdit = r.customer.id; S.cTab = r.customer.hidden ? 'hidden' : 'list'; renderCustomers().catch(fail);
@@ -1220,6 +1266,15 @@
         h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, ['来店日時', '人数', 'テーブル', 'コース', '状態'].map((x) => h('th', { text: x })))),
           h('tbody', null, history.length ? history.map((r) => h('tr', { class: 'click', onclick: () => openReservation({ ...r, customer: c, flags: r.flags || [] }) }, h('td', { text: mdw(r.date) + ' ' + r.time }), h('td', { text: guestsText(r) }), h('td', { text: tableNames(r.tableIds) || 'ウェイティング' }), h('td', { text: r.courses.map((x) => courseName(x.courseId)).join(', ') }), h('td', null, h('span', { class: 'pill ' + r.status, text: STATUS[r.status] }))))
             : h('tr', null, h('td', { colspan: 5, class: 'muted', text: '予約の記録はまだありません' })))))));
+      if (imported) {
+        box.append(h('div', { class: 'card', style: 'max-width:760px;margin-top:12px' },
+          h('h3', { text: 'トレタから取り込んだ記録（' + (imported.at ? new Date(imported.at).toLocaleDateString('ja-JP') : '') + ' 取り込み）' }),
+          h('p', { text: '来店 ' + imported.visits + '回・キャンセル ' + imported.cancels + '回・No Show ' + imported.noshows + '回' + (imported.registeredAt ? '・トレタに登録 ' + imported.registeredAt.replace(/-/g, '/') : '') }),
+          h('p', { class: 'hint', text: '上の「来店の履歴」の回数には、この回数も足してあります。取り消した予約と、取り込んだ日より先の予約は、来店に数えていません。'
+            + (imported.tv != null ? '（トレタの「来店回数（来店予定を含む）」は ' + imported.tv + '回）' : '') }),
+          imported.hist ? toretaHistory(imported) : imported.dates.length ? h('p', { text: '予約履歴の日付：' + imported.dates.slice().reverse().slice(0, 30).map((d) => d.replace(/-/g, '/')).join('、') + (imported.dates.length > 30 ? ' ほか' : '') }) : null,
+          imported.raw ? h('details', null, h('summary', { text: 'トレタの「ご予約履歴」の原文を見る' }), h('div', { style: 'white-space:pre-wrap;font-size:12px;margin-top:6px', text: imported.raw })) : null));
+      }
     }
   }
 
@@ -1472,6 +1527,55 @@
   }
 
   // ---------- CSVダウンロード ----------
+  // トレタなどの顧客CSVを取り込む（ファイルはこの端末の中だけで読む。外へは送らない）
+  function importSection() {
+    const fileIn = h('input', { type: 'file', accept: '.csv,text/csv' });
+    const area = h('div');
+    const go = (fn) => async () => { try { await fn(); } catch (e) { fail(e); } };
+    fileIn.addEventListener('change', async () => {
+      area.replaceChildren();
+      const f = fileIn.files && fileIn.files[0];
+      if (!f) return;
+      try {
+        const buf = await f.arrayBuffer();
+        let text;
+        try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (e) { text = new TextDecoder('shift_jis').decode(buf); }
+        const rows = C.parseCsv(text);
+        if (rows.length < 2) throw new Error('お客様の行が見つかりません（1行目が見出し、2行目からお客様の形のCSVを選んでください）');
+        const header = rows[0], body = rows.slice(1);
+        const map = C.guessImportMap(header);
+        const opts = [['', '（入れない）'], ...C.IMPORT_FIELDS.map(([k, label]) => [k, label])];
+        const sels = header.map((name, j) => {
+          const s = h('select', { 'aria-label': name + 'を入れる所' }, opts.map(([k, label]) => h('option', { value: k, text: label })));
+          s.value = map[j] || '';
+          return s;
+        });
+        const used = map.filter(Boolean).length;
+        area.append(
+          h('p', { text: '「' + f.name + '」：お客様 ' + body.length + '件・列 ' + header.length + '個（そのうち ' + used + '個を自動で当てはめました）' }),
+          h('details', { open: used < 10 }, h('summary', { text: '列の当てはめを確かめる・直す' }),
+            h('div', { class: 'table-wrap', style: 'max-height:360px' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', { text: 'CSVの列' }), h('th', { text: '台帳の項目' }))),
+              h('tbody', null, header.map((name, j) => h('tr', null, h('td', { text: name || '（見出しなし）' }), h('td', null, sels[j]))))))),
+          h('p', { class: 'hint', text: '同じお客様（トレタの顧客ID、または同じ電話番号でお名前が合う方）は、1人にまとめます。CSVの空の欄で、今入っている情報は消しません。取り込む前の台帳は、念のため自動の控えに預け直します。' }),
+          h('div', { class: 'actions' }, h('button', { class: 'primary', text: 'このCSVを取り込む', onclick: go(async () => {
+            const m = sels.map((s) => s.value);
+            if (!m.some((k) => ['lastName', 'firstName', 'lastKana', 'firstKana', 'phone'].includes(k))) throw new Error('お名前か電話番号の列を、どこかに当てはめてください');
+            if (!(await ask('お客様を取り込みます', body.length + '件のお客様を取り込みます。\n取り込んだ内容は、ほかの端末にも届きます。', { ok: '取り込む' }))) return;
+            if (acct) { try { await acct.autoBackup(L.db, true); } catch (e) { /* つながっていない時は、この端末の今日の控えが残る */ } }
+            const r = L.importCustomers(body, m);
+            await persist();
+            fileIn.value = '';
+            area.replaceChildren(...[h('p', { text: '取り込みました：新しく ' + r.added + '件・まとめた（更新） ' + r.updated + '件・飛ばした ' + r.skipped + '件' }),
+              r.problems.length ? h('details', null, h('summary', { text: '確かめてほしい行（' + r.problems.length + '件）' }), h('ul', null, r.problems.map((x) => h('li', { text: x })))) : null].filter(Boolean));
+            toast('取り込みました');
+          }) })));
+      } catch (e) { area.replaceChildren(h('p', { class: 'err', text: e.message })); }
+    });
+    return h('div', { class: 'csv-sec' }, h('h3', { text: 'トレタの顧客データを取り込む' }),
+      h('p', { class: 'hint', text: 'トレタの管理画面で書き出した「顧客」のCSVを選んでください。ファイルはこの端末の中だけで読み、外には送りません。取り込んだあと、CSVのファイルは消してください。' }),
+      h('div', { class: 'opts' }, fileIn), area);
+  }
+
   async function renderCsv() {
     const box = $('#csv-body'); box.replaceChildren();
     const y = h('select', null, [-1, 0, 1].map((n) => { const v = +S.today.slice(0, 4) + n; return h('option', { value: v, text: v }); }));
@@ -1496,6 +1600,7 @@
       h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, ['ファイル名', '更新日', ''].map((x) => h('th', { text: x })))),
         h('tbody', null, months.reverse().map((ym) => h('tr', null, h('td', { text: ym.replace('-', '_') + '.csv' }), h('td', { text: lastUpd(ym) }),
           h('td', null, h('button', { class: 'primary', text: 'ダウンロード', onclick: () => dl(ym + '-01', C.addDays(C.ymAdd(ym, 1) + '-01', -1), ym.replace('-', '_') + '.csv') })))))))),
+    importSection(),
     h('div', { class: 'csv-sec' }, h('h3', { text: 'レジ連携用CSV（お名前・電話番号は入りません）' }), h('p', { class: 'hint', text: 'レジ（POS）のデータと突き合わせて、お客様ごとの注文の傾向を分析する時に使います。' }),
       (() => { const a = h('input', { type: 'date', value: S.today.slice(0, 8) + '01' }), b = h('input', { type: 'date', value: S.today }); return h('div', { class: 'opts' }, a, h('span', { text: '〜' }), b, h('button', { text: '書き出す', onclick: async () => { try { const csv = L.posLinkCsv(a.value, b.value); await persist(); const r = await shareOrDownload('レジ連携用_' + a.value + '_' + b.value + '.csv', new Blob([csv], { type: 'text/csv' })); if (r !== 'aborted') toast('書き出しました'); } catch (e) { fail(e); } } })); })()));
   }

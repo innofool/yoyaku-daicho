@@ -180,6 +180,15 @@ hr.thin { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .hit { border: 1px solid #f7d2bb; background: var(--accent-weak); border-radius: 6px; padding: 6px 8px; font-size: 12px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .hit.linked { background: #e7f6ec; border-color: #b9e3c8; }
 .hit button { padding: 3px 8px; font-size: 11px; }
+.hit.cc { display: block; padding: 8px 10px; margin-bottom: 6px; }
+.cc-head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
+.cc-head .sep { flex: 1; }
+.cc-name { font-size: 15px; }
+.cc-nth { font-weight: 700; color: var(--accent, #b9461b); font-size: 13px; }
+.cc-line { display: flex; gap: 8px; font-size: 12px; line-height: 1.6; }
+.cc-l { flex: 0 0 5.5em; white-space: nowrap; color: #6b7280; }
+.cc-line.err span:last-child { color: #dc2626; font-weight: 700; }
+.badge.warn { background: #d97706; }
 .dl { display: grid; gap: 8px; font-size: 14px; }
 .dl .ln { display: flex; gap: 10px; align-items: flex-start; }
 .dl .ln i { font-style: normal; width: 18px; color: #4b5563; text-align: center; }

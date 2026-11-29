@@ -165,6 +165,34 @@
     base.log = new Set((db.log || []).map(logKey));
     return any ? op : null;
   }
+  // 大きな変更は、件数（n件）と大きさ（maxBytes）の両方で分ける。サーバーの「変更1件の上限」を超えないように
+  function splitOp(op, n, maxBytes) {
+    n = n || 200; maxBytes = maxBytes || 280000;
+    const enc = new TextEncoder();
+    const size = (x) => enc.encode(JSON.stringify(x)).length;
+    const chunks = (puts) => {
+      const out = [];
+      let cur = [], bytes = 0;
+      for (const x of puts) {
+        const b = size(x);
+        if (cur.length && (cur.length >= n || bytes + b > maxBytes)) { out.push(cur); cur = []; bytes = 0; }
+        cur.push(x); bytes += b;
+      }
+      if (cur.length) out.push(cur);
+      return out;
+    };
+    const parts = {};
+    for (const k of ['c', 'r']) if (op[k] && op[k].puts.length) parts[k] = chunks(op[k].puts);
+    if (!Object.values(parts).some((p) => p.length > 1)) return [op];
+    // 1つ目には消す分と設定などだけを入れ、足す・直す分は大きさで分けたかたまりごとに送る
+    const first = { ...op }, rest = [];
+    for (const k of ['c', 'r']) {
+      if (!op[k]) continue;
+      first[k] = { puts: [], dels: op[k].dels };
+      for (const p of parts[k] || []) rest.push({ [k]: { puts: p, dels: [] } });
+    }
+    return [first, ...rest];
+  }
   function applyOps(db, ops) {
     const cm = new Map((db.customers || []).map((x) => [x.id, x]));
     const rm = new Map((db.reservations || []).map((x) => [x.id, x]));
@@ -404,8 +432,9 @@
     async snapshots() { return (await this.s.keys()).filter((x) => /^snap:\d{4}-\d{2}-\d{2}$/.test(x)).sort().reverse().map((k) => k.slice(5)); }
 
     // 変更を「まだ送っていない変更」に積む（暗号化してから）
+    // （取り込みなどで大きな変更になった時は、受け口の1件の上限に収まるよう、お客様・予約を200件ずつに分けて積む）
     async record(op) {
-      this.pending.push({ cid: b64url(rand(12)), blob: await seal(this.dk, op, this._aad('op')) });
+      for (const part of splitOp(op)) this.pending.push({ cid: b64url(rand(12)), blob: await seal(this.dk, part, this._aad('op')) });
       await this.s.set('pending', this.pending);
     }
 
@@ -494,7 +523,7 @@
     return unseal(dk, j.data, 'yoyaku-backup');
   }
 
-  const api = { Account, openBackup, indexDb, diffDb, applyOps, newRecoveryCode, normRecovery, normEmail, keepDays, MIN_PASS, KEEP_DAILY, KEEP_MONTHLY };
+  const api = { Account, openBackup, indexDb, diffDb, applyOps, splitOp, newRecoveryCode, normRecovery, normEmail, keepDays, MIN_PASS, KEEP_DAILY, KEEP_MONTHLY };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.YoyakuAccount = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
