@@ -1622,7 +1622,9 @@
       intro: 'トレタの管理画面で書き出した「予約」のExcel（.xlsx）かCSVのファイルを選んでください。先に「トレタの顧客データを取り込む」と、設定のテーブル（トレタと同じ名前）を済ませておくと、お客様とテーブルがそのままつながります。ファイルはこの端末の中だけで読み、外には送りません。取り込んだあと、CSVのファイルは消してください。',
       rule: '今日から先の予約だけを取り込みます（過去の来店は、顧客データの来店回数に入っているため）。キャンセル・No Show・ご来店済みの予約は取り込みません。同じ予約ID（トレタ）は、もう一度取り込んでも1件のままです。テーブルは名前でつなぎ、合わない時はウェイティングに入れます。取り込む前の台帳は、念のため自動の控えに預け直します。',
       run: (body, m) => L.importReservations(body, m),
-      done: (r) => '取り込みました：新しく ' + r.added + '件・入れ替え ' + r.updated + '件。取り込まなかった予約：過去 ' + r.past + '件・キャンセル／No Show ' + r.cancelled + '件・ご来店済み ' + r.visited + '件・読めなかった ' + r.skipped + '件'
+      // 中身の例として出してよい列（お客様の情報が入らない列だけ）
+      sample: ['start', 'end', 'cancel', 'visit', 'source', 'tables', 'courses'],
+      done: (r) => '取り込みました：新しく ' + r.added + '件・入れ替え ' + r.updated + '件' + (r.first ? '（' + r.first.replace(/-/g, '/') + ' 〜 ' + r.last.replace(/-/g, '/') + ' の予約）' : '') + '。取り込まなかった予約：過去 ' + r.past + '件・キャンセル／No Show ' + r.cancelled + '件・ご来店済み ' + r.visited + '件・読めなかった ' + r.skipped + '件'
         + (r.noTable ? '。テーブルが決まっていない予約 ' + r.noTable + '件（ウェイティング）' : '') + (r.overlaps ? '。テーブルが重なる予約 ' + r.overlaps + '件（予約台帳の！で確かめてください）' : ''),
     },
   };
@@ -1669,11 +1671,29 @@
           return s;
         });
         const used = map.filter(Boolean).length;
+        // うまく取り込めない時に確かめられるよう、お客様の情報が入らない列の中身を少しだけ見せる
+        const sampleBox = K.sample ? (() => {
+          const lines = [];
+          for (const k of K.sample) {
+            const j = map.indexOf(k);
+            if (j < 0) continue;
+            const vals = body.map((r) => String(r[j] == null ? '' : r[j]).trim());
+            const uniq = [...new Set(vals.filter(Boolean))];
+            const label = (K.fields().find(([x]) => x === k) || [, k])[1];
+            lines.push(label + '：' + (uniq.slice(0, 5).map((x) => '「' + x.slice(0, 30) + '」').join(' ') || '（全部空）') + (uniq.length > 5 ? ' ほか' + (uniq.length - 5) + '種類' : '') + (vals.some((x) => !x) ? '・空 ' + vals.filter((x) => !x).length + '件' : ''));
+          }
+          if (map.includes('start')) {
+            const ds = body.map((r) => C.dateTimeIn(r[map.indexOf('start')])).filter(Boolean).map((x) => x.d).sort();
+            lines.unshift('予約の日付：' + (ds.length ? ds[0].replace(/-/g, '/') + ' 〜 ' + ds[ds.length - 1].replace(/-/g, '/') + '（読めた日付 ' + ds.length + '件・そのうち今日から先 ' + ds.filter((x) => x >= S.today).length + '件）' : '読めた日付がありません'));
+          }
+          return h('details', null, h('summary', { text: '中身の例を見る（うまく取り込めない時に。お客様の情報は出しません）' }), h('ul', null, lines.map((x) => h('li', { text: x }))));
+        })() : null;
         area.append(
           h('p', { text: '「' + f.name + '」：' + K.noun + ' ' + body.length + '件・列 ' + header.length + '個（そのうち ' + used + '個を自動で当てはめました）' }),
           h('details', { open: used < 10 }, h('summary', { text: '列の当てはめを確かめる・直す' }),
             h('div', { class: 'table-wrap', style: 'max-height:360px' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, h('th', { text: 'CSVの列' }), h('th', { text: '台帳の項目' }))),
               h('tbody', null, header.map((name, j) => h('tr', null, h('td', { text: name || '（見出しなし）' }), h('td', null, sels[j]))))))),
+          sampleBox,
           h('p', { class: 'hint', text: K.rule }),
           h('div', { class: 'actions' }, h('button', { class: 'primary', text: 'このファイルを取り込む', onclick: go(async () => {
             const m = sels.map((s) => s.value);

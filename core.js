@@ -327,7 +327,15 @@
   function guessResMap(header) { return guessMapBy(header, RES_IMPORT_FIELDS, TORETA_RES_ORDER); }
   // 「2026/12/05 18:00」などから日付と時刻を取り出す
   function dateTimeIn(text) {
-    const m = /(\d{4})\s*[\/\-.年]\s*(\d{1,2})\s*[\/\-.月]\s*(\d{1,2})日?(?:\s*(?:\([^)]{1,3}\))?\s*(\d{1,2})\s*[:時]\s*(\d{2}))?/.exec(String(text || '').normalize('NFKC'));
+    const raw = String(text == null ? '' : text).normalize('NFKC').trim();
+    // Excel の日付が数のまま入っている時（例：46360.770833）
+    if (/^\d{5}(\.\d+)?$/.test(raw)) {
+      const x = Math.round(+raw * 1440) / 1440, dt = new Date(Math.round((x - 25569) * 86400000));
+      const d0 = dt.getUTCFullYear() + '-' + pad(dt.getUTCMonth() + 1) + '-' + pad(dt.getUTCDate());
+      return isDate(d0) ? { d: d0, t: x % 1 ? pad(dt.getUTCHours()) + ':' + pad(dt.getUTCMinutes()) : '' } : null;
+    }
+    // 「2026/12/04 18:30」「2026-12-04T18:30:00+09:00」「2026年12月4日(金) 18時30分」など
+    const m = /(\d{4})\s*[\/\-.年]\s*(\d{1,2})\s*[\/\-.月]\s*(\d{1,2})日?(?:\s*(?:\([^)]{1,3}\))?\s*T?\s*(\d{1,2})\s*[:時]\s*(\d{2}))?/.exec(raw);
     if (!m) return null;
     const d = m[1] + '-' + pad(+m[2]) + '-' + pad(+m[3]);
     if (!isDate(d)) return null;
@@ -992,7 +1000,13 @@
       for (const c of d.customers) for (const im of impsOf(c)) if (im.id) byTid.set(String(im.id), c);
       const byRes = new Map(d.reservations.filter((r) => r.toretaId).map((r) => [r.toretaId, r]));
       const num = (x, dflt) => { const t = String(x == null ? '' : x).normalize('NFKC').replace(/[^\d]/g, ''); return t === '' ? dflt : Math.min(+t, 300); };
-      const yes = (x) => { const t = String(x || '').normalize('NFKC').trim(); return !!t && !/^(0|false|no|いいえ|なし|-|ー)$/i.test(t); };
+      // キャンセルの欄：はっきりキャンセルと分かる書き方（1・TRUE・キャンセル・日時など）の時だけキャンセルにする
+      const yes = (x) => {
+        const t = String(x == null ? '' : x).normalize('NFKC').trim();
+        if (!t) return false;
+        if (/^(1|true|yes|y|はい|○|◯|●|✓|済|済み|キャンセル|キャンセル済み?|cancel|cancell?ed|取消|取消済み?|取り消し)$/i.test(t)) return true;
+        return !!dateTimeIn(t) && /\d{4}/.test(t);
+      };
       const srcOf = (x) => {
         const t = String(x || '').normalize('NFKC');
         if (!t.trim()) return '電話';
@@ -1012,9 +1026,13 @@
         if (!at || !at.t) { res.skipped++; note(line + '：予約の日時が読めないので飛ばしました'); return; }
         if (at.d < today) { res.past++; return; }
         if (yes(v.cancel)) { res.cancelled++; return; }
-        const vs = String(v.visit || '').normalize('NFKC');
-        if (/no[\s_-]*show|ノーショー|無断/i.test(vs) || /^(キャンセル|cancel)/i.test(vs)) { res.cancelled++; return; }
-        if (/退店|着席|来店済|visited|seated|checked/i.test(vs) || (/来店/.test(vs) && !/未来店|来店前|予定/.test(vs))) { res.visited++; return; }
+        const vs = String(v.visit || '').normalize('NFKC').trim();
+        if (/^(キャンセル|cancel)/i.test(vs)) { res.cancelled++; return; }
+        // 来店ステータスは、今日までの予約の時だけ見る（先の日の予約は、まだ来店していないので）
+        if (at.d <= today) {
+          if (/no[\s_-]*show|ノーショー|無断/i.test(vs)) { res.cancelled++; return; }
+          if (/退店|着席|来店済|visited|seated|checked|left/i.test(vs) || (/来店/.test(vs) && !/未来店|来店前|予定|待ち/.test(vs))) { res.visited++; return; }
+        }
         // 終わりの時刻（日付をまたぐ時は 24時を足す）
         const slot = slotAt(this.db.settings, at.d, at.t);
         let stayMin = slot.stay;
@@ -1088,6 +1106,8 @@
           if (!cur && rec) r.createdAt = rec.d + 'T' + (rec.t || '00:00') + ':00+09:00';
           if (out.reservation.flags && out.reservation.flags.includes('重複')) res.overlaps++;
           if (cur) res.updated++; else res.added++;
+          if (!res.first || at.d < res.first) res.first = at.d;
+          if (!res.last || at.d > res.last) res.last = at.d;
         } catch (err) { res.skipped++; note(line + '（' + at.d.replace(/-/g, '/') + ' ' + at.t + '）：' + err.message); }
       });
       this._log('予約をCSVから取り込み', '追加' + res.added + '・更新' + res.updated + '・過去' + res.past + '・取消' + res.cancelled + '・来店済み' + res.visited + '・飛ばした' + res.skipped);
