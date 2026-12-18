@@ -1481,11 +1481,13 @@
       h('hr'), ln('☺', who), f.phone ? ln('☎', f.phone + (f.phone2 ? ' / ' + f.phone2 : '')) : null, f.company ? ln('🏢', f.company) : null,
       h('hr'), b.courses.length ? ln('🍽', b.courses.map((x) => courseName(x.courseId) + ' ' + (x.count === '' ? b.adults + b.kids : x.count) + '名').join(', ')) : null,
       f.tags.length ? ln('🏷', f.tags.join(', ')) : null, f.memo ? ln('📝', f.memo) : null, f.free ? ln('◇', S.boot.free.label + '：' + f.free) : null, f.source ? ln('☏', '予約経路：' + f.source) : null));
-    const staffSel = h('select', null, h('option', { value: '', text: '(担当者を選んでください)' }), S.boot.staff.map((s) => h('option', { value: s, text: s })), h('option', { value: 'その他', text: 'その他' }));
+    const staffSel = h('select', null, h('option', { value: '', text: '(担当者を選んでください)' }), S.boot.staff.map((s) => h('option', { value: s, text: s })),
+      f.staff && f.staff !== 'その他' && !S.boot.staff.includes(f.staff) ? h('option', { value: f.staff, text: f.staff }) : null, // 設定にない名前（トレタから取り込んだ担当者など）も、そのまま見せる
+      h('option', { value: 'その他', text: 'その他' }));
     staffSel.value = f.staff || '';
-    const ok = h('button', { class: 'blue', text: '確定', disabled: S.boot.staff.length && !f.staff, onclick: confirmSave });
-    staffSel.addEventListener('change', () => { f.staff = staffSel.value; ok.disabled = S.boot.staff.length && !f.staff; });
-    foot.append(fld('担当者', staffSel), h('div', { class: 'row2' }, h('button', { class: 'primary-line', text: '戻る', onclick: () => { P.step = 'form'; renderPanel(); renderTime(); } }), ok));
+    const ok = h('button', { class: 'blue', text: '確定', disabled: !f.staff, onclick: confirmSave });
+    staffSel.addEventListener('change', () => { f.staff = staffSel.value; ok.disabled = !f.staff; });
+    foot.append(fld('担当者', staffSel), S.boot.staff.length ? '' : h('p', { class: 'hint', text: '担当者の名前は「設定」の「お店・テーブル・コース」で足せます。' }), h('div', { class: 'row2' }, h('button', { class: 'primary-line', text: '戻る', onclick: () => { P.step = 'form'; renderPanel(); renderTime(); } }), ok));
   }
   async function confirmSave() {
     try {
@@ -1917,7 +1919,8 @@
       box.append(pie(title, r.rows, key));
       if (t === 'course') box.append(h('div', { class: 'card' }, table(['#', '名前', '人数', '金額'], [...r.rows.map((x, i) => ({ cells: [i + 1, x.name, x.guests, yen(x.amount)] })), { total: true, cells: ['', '合計', r.rows.reduce((q2, x) => q2 + x.guests, 0), yen(r.rows.reduce((q2, x) => q2 + x.amount, 0))] }], { left: true })));
       else if (t === 'free') box.append(h('div', { class: 'card' }, table(['#', '名前', '組数', '人数'], r.rows.map((x, i) => ({ cells: [i + 1, x.name, x.groups, x.guests] })), { left: true }), S.boot.free.options.length ? null : h('p', { class: 'hint', text: '自由設定欄の選択肢は「設定」で決めます' })));
-      else box.append(h('div', { class: 'card' }, table(['#', '名前', '組数'], r.rows.map((x, i) => ({ cells: [i + 1, x.name, x.groups] })), { left: true })));
+      else box.append(h('div', { class: 'card' }, table(['#', '名前', '組数'], r.rows.map((x, i) => ({ cells: [i + 1, x.name, x.groups] })), { left: true }),
+        t === 'staff' && r.rows.some((x) => x.name.startsWith('担当者なし')) ? h('p', { class: 'hint', text: '「担当者なし」は、担当者の名前が入っていない予約です。「トレタから取り込み」の分は、担当者の列を読めなかった前の取り込みで入った予約か、トレタのファイルでも空の予約です。同じファイルをもう一度取り込むと、ファイルに名前がある分は入ります。' }) : null));
       box.append(now());
       return;
     }
@@ -2032,7 +2035,7 @@
       done: (r) => '取り込みました：新しく ' + (r.added || 0) + '件・入れ替え ' + (r.updated || 0) + '件' + (r.first ? '（' + r.first.replace(/-/g, '/') + ' 〜 ' + r.last.replace(/-/g, '/') + ' の予約）' : '')
         + (r.pastVisits || r.pastCancels ? '。そのうち過去の来店 ' + (r.pastVisits || 0) + '件・過去のキャンセル／No Show ' + (r.pastCancels || 0) + '件' : '')
         + '。取り込まなかった予約：過去 ' + (r.past || 0) + '件・キャンセル／No Show ' + (r.cancelled || 0) + '件・ご来店済み ' + (r.visited || 0) + '件・読めなかった ' + (r.skipped || 0) + '件'
-        + (r.noTable ? '。テーブルが決まっていない予約 ' + r.noTable + '件（ウェイティング）' : '') + (r.overlaps ? '。テーブルが重なる予約 ' + r.overlaps + '件（予約台帳の！で確かめてください）' : ''),
+        + (r.noTable ? '。テーブルが決まっていない予約 ' + r.noTable + '件（ウェイティング）' : '') + (r.noStaff ? '。担当者が空の予約 ' + r.noStaff + '件（そのうちネット予約 ' + r.noStaffWeb + '件）' : '') + (r.overlaps ? '。テーブルが重なる予約 ' + r.overlaps + '件（予約台帳の！で確かめてください）' : ''),
     },
   };
   // Excel（.xlsx）の圧縮を戻す（ブラウザの機能を使う。外へは送らない）

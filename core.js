@@ -324,6 +324,8 @@
     if (used.size < 5 && header.filter((x) => String(x || '').trim()).length === order.length) return header.map((x, i) => order[i] || '');
     return map;
   }
+  // 分析の担当者で、担当者が空の予約をどこから来たかで分けて出す時の名前
+  const NO_STAFF = { web: '担当者なし（ネット予約）', toreta: '担当者なし（トレタから取り込み）', own: '担当者なし（この台帳で登録）' };
   function guessResMap(header) { return guessMapBy(header, RES_IMPORT_FIELDS, TORETA_RES_ORDER); }
   // 「2026/12/05 18:00」などから日付と時刻を取り出す
   function dateTimeIn(text) {
@@ -1191,7 +1193,7 @@
       if (rows.length > 30000) throw bad('一度に取り込めるのは3万件までです');
       const withPast = !!(opt && opt.past);
       const d = this.db, today = localDate();
-      const res = { added: 0, updated: 0, past: 0, cancelled: 0, visited: 0, skipped: 0, noTable: 0, overlaps: 0, pastVisits: 0, pastCancels: 0, problems: [] };
+      const res = { added: 0, updated: 0, past: 0, cancelled: 0, visited: 0, skipped: 0, noTable: 0, overlaps: 0, pastVisits: 0, pastCancels: 0, noStaff: 0, noStaffWeb: 0, problems: [] };
       const note = (msg) => { if (res.problems.length < 80) res.problems.push(msg); };
       const nk = (x) => String(x || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
       const tableBy = new Map(d.tables.map((t) => [nk(t.name), t]));
@@ -1325,7 +1327,7 @@
         try {
           const out = this.saveReservation({
             date: at.d, time: at.t, stayMin, resetMin: cur ? cur.resetMin : slot.reset, ...input, tableIds, courses, source, memo, tags,
-            staff: v.staff || '', status, allowOverlap: true,
+            staff: v.staff || (cur && cur.staff) || '', status, allowOverlap: true, // ファイルの担当者が空の時は、台帳で入れた担当者を消さない
             ...(customerId ? { customerId } : cur ? {} : { customerId: null }),
           }, cur ? cur.id : undefined);
           const r = out.saved;
@@ -1336,6 +1338,7 @@
           if (!cur && rec) r.createdAt = rec.d + 'T' + (rec.t || '00:00') + ':00+09:00';
           if (status === 'booked' && this._conflicts(r).length) res.overlaps++;
           if (cur) res.updated++; else res.added++;
+          if (!r.staff) { res.noStaff++; if (source === 'ネット予約') res.noStaffWeb++; } // 担当者が空の予約（理由を見分けるため、ネット予約は別に数える）
           if (!res.first || at.d < res.first) res.first = at.d;
           if (!res.last || at.d > res.last) res.last = at.d;
         } catch (err) { res.skipped++; note(line + '（' + at.d.replace(/-/g, '/') + ' ' + at.t + '）：' + err.message); }
@@ -1683,7 +1686,7 @@
         const m = new Map();
         const add = (key, groups, guests, amount) => { const x = m.get(key) || { name: key, groups: 0, guests: 0, amount: 0 }; x.groups += groups; x.guests += guests; x.amount += amount || 0; m.set(key, x); };
         for (const r of list) {
-          if (kind === 'staff') add(r.staff || '（未選択）', 1, r.guests);
+          if (kind === 'staff') add(r.staff || (r.source === 'ネット予約' ? NO_STAFF.web : r.src === 'toreta' ? NO_STAFF.toreta : NO_STAFF.own), 1, r.guests);
           else if (kind === 'free') { if (r.free) add(r.free, 1, r.guests); }
           else if (kind === 'tags') for (const t of r.tags) add(t, 1, r.guests);
           else {
