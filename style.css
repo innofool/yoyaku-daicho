@@ -434,3 +434,7 @@ hr.thin { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .th-detail { display: grid; gap: 4px; padding: 4px 2px; font-size: 13px; }
 .th-l { display: grid; grid-template-columns: 6em 1fr; gap: 8px; }
 .th-memo { white-space: pre-wrap; }
+
+/* お客様の画面：頼んだコースのまとめ */
+.cs-sum { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 10px; font-size: 13px; }
+.cs-chip { background: #fff4e5; border: 1px solid #f5c27a; border-radius: 999px; padding: 2px 10px; }

@@ -499,6 +499,11 @@
   }
 
   function courseName(id) { const c = S.boot.courses.find((x) => x.id === id); return c ? c.name : ''; }
+  // 予約のコース（台帳のコースと、トレタから取り込んだ台帳にないコース名）。sep＝数の付け方
+  function courseList(r, fmt) {
+    const f = fmt || ((n, k) => n + (k ? '×' + k : ''));
+    return [...(r.courses || []).map((x) => f(courseName(x.courseId), x.count)), ...(r.extCourses || []).map((x) => f(x.name, x.count))].filter(Boolean);
+  }
   function tableNames(ids) { return ids.map((id) => (S.boot.tables.find((t) => t.id === id) || {}).name).filter(Boolean).join(', '); }
   function capText(t) { return (t.min || 1) === t.cap ? t.cap + ' 名' : (t.min || 1) + '-' + t.cap + ' 名'; }
   function sama(c) { return c ? (c.name || c.kana || c.phone || 'お名前なし') + ' 様' : 'お名前なし'; }
@@ -807,7 +812,7 @@
         h('td', null, h('b', { class: 'who', text: sama(c) }), c ? h('span', { class: 'vbadge', text: c.visits }) : null, isVip(c) ? h('span', { class: 'badge vip', text: 'VIP' }) : null,
           c && c.phone ? h('div', { class: 'muted', text: c.phone }) : null, c && c.allergy ? h('div', { class: 'err', text: '⚠ ' + c.allergy }) : null),
         h('td', { class: 'num', text: guestsText(r) }), h('td', { text: tableNames(r.tableIds) || 'ウェイティング' }),
-        h('td', { text: r.courses.map((x) => courseName(x.courseId) + '×' + x.count).join(', ') }),
+        h('td', { text: courseList(r).join(', ') }),
         h('td', null, r.tags.map((g) => h('div', { class: 'badge tag', text: g }))), h('td', { text: r.memo }),
         h('td', null, h('span', { class: 'pill ' + r.status, text: STATUS[r.status] }), r.flags.map((f) => h('div', null, h('span', { class: 'badge flag f2', text: f }))))));
     }
@@ -1391,7 +1396,7 @@
         line('日時', dShort(r.date + ' ' + r.time) + '〜' + toTime(toMin(r.time) + r.stayMin)),
         line('人数', guestsText(r)),
         line('テーブル', tableNames(r.tableIds) || 'ウェイティング（席なし）'),
-        line('コース', r.courses.map((x) => courseName(x.courseId) + (x.count ? ' ×' + x.count : '')).filter(Boolean).join('、')),
+        line('コース', courseList(r, (n, k) => n + (k ? ' ×' + k : '')).join('、')),
         line('予約経路', r.source),
         line('予約タグ', r.tags.join('・')),
         line('担当者', r.staff),
@@ -1509,7 +1514,7 @@
       c && c.phone ? ln('☎', c.phone + (c.phone2 ? ' / ' + c.phone2 : '')) : null, c && c.company ? ln('🏢', c.company) : null,
       c && c.allergy ? ln('⚠', h('span', { class: 'err', text: c.allergy })) : null,
       h('hr'), r.tags.length ? ln('🏷', r.tags.join(', ')) : null,
-      r.courses.length ? ln('🍽', r.courses.map((x) => courseName(x.courseId) + ' ' + x.count + '名').join(', ')) : null,
+      courseList(r).length ? ln('🍽', courseList(r, (n, k) => n + ' ' + k + '名').join(', ')) : null,
       r.memo ? ln('📝', r.memo) : null, r.free ? ln('◇', S.boot.free.label + '：' + r.free) : null, r.source ? ln('☏', '予約経路：' + r.source) : null,
       r.staff ? ln('✎', '担当者：' + r.staff) : null,
       r.flags.length ? ln('!', r.flags.map((f) => h('span', { class: 'badge flag f2', text: f }))) : null));
@@ -1664,8 +1669,8 @@
   }
   async function renderCustForm(id) {
     const box = $('#c-form'); box.replaceChildren();
-    let c = null, history = [], imported = null, similar = [];
-    if (id) { const r = await api('GET', '/customers/' + id); c = r.customer; history = r.history; imported = r.imported; similar = r.similar || []; }
+    let c = null, history = [], imported = null, similar = [], courseSum = [];
+    if (id) { const r = await api('GET', '/customers/' + id); c = r.customer; history = r.history; imported = r.imported; similar = r.similar || []; courseSum = r.courseSummary || []; }
     const v = (k) => (c ? c[k] || '' : '');
     const inp = (k, ph, type) => h('input', { name: k, value: v(k), placeholder: ph || '', type: type || 'text' });
     let attrs = c ? [...c.tags] : [];
@@ -1728,8 +1733,10 @@
     box.append(form);
     if (c) {
       box.append(h('div', { class: 'card', style: 'max-width:760px;margin-top:12px' }, h('h3', { text: '来店の履歴（来店 ' + c.visits + '回・予約取消 ' + c.cancels + '回・No Show ' + c.noshows + '回）' }),
+        courseSum.length ? h('div', { class: 'cs-sum' }, h('span', { class: 'muted', text: '頼んだコース（来店した予約）' }),
+          ...courseSum.map((x) => h('span', { class: 'cs-chip', title: '最後に頼んだ日 ' + x.last.replace(/-/g, '/'), text: x.name + ' ' + x.times + '回' + (x.people ? '（のべ' + x.people + '名）' : '') }))) : null,
         h('div', { class: 'table-wrap' }, h('table', { class: 'tbl' }, h('thead', null, h('tr', null, ['来店日時', '人数', 'テーブル', 'コース', '状態'].map((x) => h('th', { text: x })))),
-          h('tbody', null, history.length ? history.map((r) => h('tr', { class: 'click', onclick: () => openReservation({ ...r, customer: c, flags: r.flags || [] }) }, h('td', { text: mdw(r.date) + ' ' + r.time }), h('td', { text: guestsText(r) }), h('td', { text: tableNames(r.tableIds) || 'ウェイティング' }), h('td', { text: r.courses.map((x) => courseName(x.courseId)).join(', ') }), h('td', null, h('span', { class: 'pill ' + r.status, text: STATUS[r.status] }))))
+          h('tbody', null, history.length ? history.map((r) => h('tr', { class: 'click', onclick: () => openReservation({ ...r, customer: c, flags: r.flags || [] }) }, h('td', { text: mdw(r.date) + ' ' + r.time }), h('td', { text: guestsText(r) }), h('td', { text: tableNames(r.tableIds) || 'ウェイティング' }), h('td', { text: courseList(r, (n) => n).join(', ') }), h('td', null, h('span', { class: 'pill ' + r.status, text: STATUS[r.status] }))))
             : h('tr', null, h('td', { colspan: 5, class: 'muted', text: '予約の記録はまだありません' })))))));
       if (imported) {
         box.append(h('div', { class: 'card', style: 'max-width:760px;margin-top:12px' },
@@ -1961,7 +1968,7 @@
       const rows = list.map((x) => {
         const c = x.customer, cells = [x.time + '-' + toTime(toMin(x.time) + x.stayMin), (opt['VIP/要注意マーク'] && c && c.tags.some((t) => /^(vip|要注意)$/i.test(t)) ? '★' : '') + nm(c) + ' 様', guestsText(x), tableNames(x.tableIds) || '未定'];
         if (opt['来店回数']) cells.push(c ? c.visits : ''); if (opt['電話番号']) cells.push(c ? c.phone : ''); if (opt['会社名']) cells.push(c ? c.company : ''); if (opt['お客様属性']) cells.push(c ? c.tags.join('・') : '');
-        if (opt['コースとお客様のアレルギー情報']) cells.push(x.courses.map((k) => courseName(k.courseId) + '×' + k.count).join(', ') + (c && c.allergy ? ' ⚠' + c.allergy : '')); if (opt['予約タグ']) cells.push(x.tags.join('・'));
+        if (opt['コースとお客様のアレルギー情報']) cells.push(courseList(x).join(', ') + (c && c.allergy ? ' ⚠' + c.allergy : '')); if (opt['予約タグ']) cells.push(x.tags.join('・'));
         if (opt['自由設定欄']) cells.push(x.free); if (opt['予約メモ']) cells.push(x.memo); if (opt['受付情報']) cells.push(stamp(x.createdAt) + (x.staff ? ' ' + x.staff : ''));
         return cells;
       });

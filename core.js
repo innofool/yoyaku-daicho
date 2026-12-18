@@ -293,7 +293,7 @@
     ['memo', 'メモ', (n) => n === 'メモ'],
     ['receivedAt', '受付時間', (n) => n === '受付時間' || n === '受付日時'],
     ['latestAt', '最新受付時間', (n) => n === '最新受付時間'],
-    ['staff', '担当者', (n) => n === '担当者'],
+    ['staff', '担当者', (n) => n === '担当者' || n === '担当者名' || n === '担当スタッフ'],
     ['cancel', 'キャンセル', (n) => n === 'キャンセル'],
     ['cancelReason', 'キャンセル理由', (n) => n === 'キャンセル理由'],
     ['cancelNote', 'キャンセル備考', (n) => n === 'キャンセル備考'],
@@ -886,13 +886,30 @@
       return { customers: out, total, all: this.db.customers.filter((c) => !c.hidden).length, hiddenCount: this.db.customers.filter((c) => c.hidden).length, staleBefore, tags };
     }
 
+    // お客様が来店した時に頼んだコース（多い順）。台帳にないトレタのコース名も数える
+    _courseSummary(customerId) {
+      const m = new Map();
+      for (const r of this.db.reservations) {
+        if (r.customerId !== customerId || !VISITED.has(r.status)) continue;
+        const names = [];
+        for (const c of r.courses) { const k = this.db.courses.find((x) => x.id === c.courseId); if (k) names.push([k.name, c.count]); }
+        for (const c of r.extCourses || []) names.push([c.name, c.count]);
+        for (const [name, count] of names) {
+          const x = m.get(name) || { name, times: 0, people: 0, last: '' };
+          x.times++; x.people += count || 0; if (r.date > x.last) x.last = r.date;
+          m.set(name, x);
+        }
+      }
+      return [...m.values()].sort((a, b) => b.times - a.times || b.last.localeCompare(a.last));
+    }
+
     getCustomer(id) {
       const c = this.db.customers.find((x) => x.id === id);
       if (!c) throw bad('お客様が見つかりません', 404);
       const history = this.db.reservations.filter((r) => r.customerId === id)
         .sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time)).map((r) => this._resOut(r, true));
       const im = combineImps(impsOf(c));
-      return { customer: this._brief(c), history, imported: im ? { visits: im.visits || 0, cancels: im.cancels || 0, noshows: im.noshows || 0, dates: im.dates || [], hist: im.hist || null, shop: im.shop || '', tv: im.tv == null ? null : im.tv, day: im.day || '', raw: im.raw || '', registeredAt: im.registeredAt || '', at: im.at || '', toretaId: im.id || '', parts: im.parts || 1 } : null, similar: this.similarCustomers(id) };
+      return { customer: this._brief(c), history, courseSummary: this._courseSummary(id), imported: im ? { visits: im.visits || 0, cancels: im.cancels || 0, noshows: im.noshows || 0, dates: im.dates || [], hist: im.hist || null, shop: im.shop || '', tv: im.tv == null ? null : im.tv, day: im.day || '', raw: im.raw || '', registeredAt: im.registeredAt || '', at: im.at || '', toretaId: im.id || '', parts: im.parts || 1 } : null, similar: this.similarCustomers(id) };
     }
 
     _custFields(input, cur) {
@@ -1269,19 +1286,19 @@
         if (input.kidsMin > input.kids) input.kidsMin = input.kids;
         const guests = input.adults + input.kids;
         // コース：台帳にあるコースの名前と合えばコースに、合わなければメモに残す
-        const courses = [], courseMemo = [];
+        const courses = [], courseMemo = [], extCourses = [];
         for (const part of String(v.courses || '').split(/[,、，\n]+/).map((x) => x.trim()).filter(Boolean)) {
           const cm = /^(.*?)[\s]*(?:[×xX＊*]\s*(\d+)|\((\d+)\s*名?\)|（(\d+)\s*名?）|(\d+)\s*名)\s*$/.exec(part.normalize('NFKC'));
           const name = cm ? cm[1].trim() : part, count = cm ? +(cm[2] || cm[3] || cm[4] || cm[5]) : guests;
           const hit = courseBy.find(([n]) => n === nk(name)) || courseBy.find(([n]) => n && (nk(name).includes(n) || n.includes(nk(name))));
           if (hit && courses.length < 10) courses.push({ courseId: hit[1].id, count: Math.min(count || guests, 300) });
-          else courseMemo.push(part);
+          else { courseMemo.push(part); if (extCourses.length < 10) extCourses.push({ name: str(name, 60), count: Math.min(count || guests, 300) }); }
         }
         const source = srcOf(v.source || v.sourceKey);
         const nameIn = [v.lastName, v.firstName].filter(Boolean).join(' ');
         const memo = [v.memo,
           v.opt1 && 'オプション1：' + v.opt1, v.opt2 && 'オプション2：' + v.opt2,
-          courseMemo.length && 'コース：' + courseMemo.join('、') + (v.courseTotal ? '（コース金額 ' + v.courseTotal + '）' : ''),
+          v.courseTotal && String(v.courseTotal).replace(/[^\d]/g, '') !== '' && +String(v.courseTotal).replace(/[^\d]/g, '') > 0 && 'コース金額：' + v.courseTotal,
           v.resName && normText(v.resName) !== normText(nameIn) && 'ご予約名：' + v.resName,
           (source === 'ネット予約' || source === 'その他') && v.source && '経路：' + v.source,
         ].filter(Boolean).join('\n');
@@ -1313,6 +1330,7 @@
           }, cur ? cur.id : undefined);
           const r = out.saved;
           r.src = 'toreta';
+          if (extCourses.length) r.extCourses = extCourses; else delete r.extCourses;
           if (v.toretaResId) { r.toretaId = v.toretaResId; byRes.set(v.toretaResId, r); }
           const rec = dateTimeIn(v.receivedAt);
           if (!cur && rec) r.createdAt = rec.d + 'T' + (rec.t || '00:00') + ':00+09:00';
@@ -1668,7 +1686,10 @@
           if (kind === 'staff') add(r.staff || '（未選択）', 1, r.guests);
           else if (kind === 'free') { if (r.free) add(r.free, 1, r.guests); }
           else if (kind === 'tags') for (const t of r.tags) add(t, 1, r.guests);
-          else for (const c of r.courses) { const k = this.db.courses.find((x) => x.id === c.courseId); if (k) add(k.name, 1, c.count, k.price * c.count); }
+          else {
+            for (const c of r.courses) { const k = this.db.courses.find((x) => x.id === c.courseId); if (k) add(k.name, 1, c.count, k.price * c.count); }
+            for (const c of r.extCourses || []) add(c.name, 1, c.count, 0);
+          }
         }
         const rows = [...m.values()].sort((x, y) => (kind === 'course' ? y.guests - x.guests : y.groups - x.groups));
         return { ym, rows };
