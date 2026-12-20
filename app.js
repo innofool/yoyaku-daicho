@@ -537,6 +537,17 @@
     $('#h-info').replaceChildren(h('b', { text: '本日の情報（' + mdw(S.today) + '）' }), h('div', { text: ti || '情報はありません', style: 'white-space:pre-wrap;margin-top:6px' }));
   }
 
+  // 予約の変更履歴：何が、何から何に変わったか
+  function diffRows(diff) {
+    return (diff || []).map(([k, a, b]) => h('div', { class: 'df' }, h('span', { class: 'df-k', text: k === '自由項目' ? S.boot.free.label || k : k }), h('span', null, h('span', { class: a ? 'df-a' : '', text: a || 'なし' }), ' → ', h('b', { text: b || 'なし' }))));
+  }
+  function historyBox(r) {
+    const year = (iso) => { const y = new Date(iso).getFullYear(); return y === +S.today.slice(0, 4) ? '' : y + '年'; };
+    return h('div', { class: 'hist' }, h('div', { class: 'hist-t', text: '変更履歴（新しい順）' }), r.history.slice().reverse().map((x) => h('div', { class: 'hist-e' },
+      h('div', null, h('span', { class: 'badge ' + x.type, text: EV[x.type] }), ' ' + year(x.t) + stamp(x.t) + (x.staff ? '　担当：' + x.staff : '') + (x.by === 'toreta' ? '　トレタから取り込み' : '')),
+      x.diff ? (x.diff.length ? diffRows(x.diff) : h('div', { class: 'df', text: '内容は同じまま' })) : x.type === 'new' ? null : h('div', { class: 'df', text: '（変更の中身は残っていません）' }))));
+  }
+
   // ---------- 受付履歴 ----------
   $$('#rc-tabs button').forEach((b) => b.addEventListener('click', () => { S.rcTab = b.dataset.tab; S.rcLimit = 10; renderReceived().catch(fail); }));
   $('#rc-more').addEventListener('click', () => { S.rcLimit += 10; renderReceived().catch(fail); });
@@ -551,7 +562,7 @@
       tb.append(h('tr', { class: 'click', onclick: () => openReservation(x) },
         h('td', null, h('div', { text: stamp(row.t) + ' ' + (row.type === 'new' ? '受付' : row.type === 'cancel' ? '取消' : '変更') }), row.staff ? h('div', { class: 'muted', text: row.staff }) : null, h('span', { class: 'badge ' + row.type, text: EV[row.type] })),
         h('td', { text: mdw(x.date) + ' ' + x.time }),
-        h('td', null, h('b', { class: 'who', text: sama(x.customer) })),
+        h('td', null, h('b', { class: 'who', text: sama(x.customer) }), row.diff && row.diff.length ? h('div', { class: 'rc-diff' }, diffRows(row.diff)) : null),
         h('td', null, h('div', { text: guestsText(x) }), h('div', { class: 'muted', text: tableNames(x.tableIds) || 'ウェイティング' })),
         h('td', null, x.tags.map((g) => h('div', { class: 'badge tag', text: g })), x.flags.map((f) => h('div', null, h('span', { class: 'badge flag' + (f === '営業時間外' ? '' : ' f2'), text: f }))))));
     }
@@ -1451,6 +1462,14 @@
       line('メモ', c.memo ? (c.memo.length > 80 ? c.memo.slice(0, 80) + '…' : c.memo) : ''),
       c.cancels || c.noshows ? line('注意', '予約取消 ' + c.cancels + '回・No Show ' + c.noshows + '回', 'err') : null);
   }
+  // つないだお客様と違うお名前が入っているか（空だった欄を埋めただけの時は、変わったとみなさない）
+  function nameChanged(f) {
+    const c = f.customer; if (!c) return false;
+    const j = (a, b) => C.normText((a || '') + (b || ''));
+    const k1 = j(c.lastName, c.firstName), k2 = j(f.lastName, f.firstName), y1 = j(c.lastKana, c.firstKana), y2 = j(f.lastKana, f.firstKana);
+    if (k1 && k2) return k1 !== k2;
+    return !!(y1 && y2 && y1 !== y2);
+  }
   function formBody() {
     const f = P.f;
     return {
@@ -1458,7 +1477,8 @@
       adults: f.adults === '' ? 0 : +f.adults, adultsMin: f.adultsMin === '' ? '' : +f.adultsMin, kids: +f.kids || 0, kidsMin: f.kidsMin === '' ? '' : +f.kidsMin,
       tableIds: f.tableIds, courses: f.courses.filter((x) => x.courseId), memo: f.memo, tags: f.tags, free: f.free, source: f.source, staff: f.staff,
       status: P.r ? P.r.status : 'booked',
-      customerId: f.customer ? f.customer.id : null,
+      // 別の方に替わった時はつなぎ直す（前の方の登録は書き換えない）
+      customerId: f.customer && !(nameChanged(f) && f.nameAs === 'other') ? f.customer.id : null,
       customer: { phone: f.phone, phone2: f.phone2, lastName: f.lastName, firstName: f.firstName, lastKana: f.lastKana, firstKana: f.firstKana, company: f.company },
     };
   }
@@ -1472,7 +1492,8 @@
   }
   function panelConfirm(body, foot) {
     const f = P.f, b = formBody();
-    const who = f.customer ? sama(f.customer) : ([f.lastName, f.firstName].filter(Boolean).join(' ') || [f.lastKana, f.firstKana].filter(Boolean).join(' ') || (String(f.phone).replace(/\D/g, '') === C.WALKIN ? 'ウォークイン' : 'お名前なし')) + (f.lastName || f.firstName || f.lastKana || f.firstKana ? ' 様' : '');
+    const renamed = nameChanged(f);
+    const who = f.customer && !renamed ? sama(f.customer) : ([f.lastName, f.firstName].filter(Boolean).join(' ') || [f.lastKana, f.firstKana].filter(Boolean).join(' ') || (String(f.phone).replace(/\D/g, '') === C.WALKIN ? 'ウォークイン' : 'お名前なし')) + (f.lastName || f.firstName || f.lastKana || f.firstKana ? ' 様' : '');
     const ln = (ic, ...t) => h('div', { class: 'ln' }, h('i', { text: ic }), h('div', null, ...t));
     body.append(h('div', { class: 'dl' },
       ln('⏰', f.start + ' - ' + f.end + (f.timeLimit ? '（時間制限あり）' : '') + (+f.resetMin ? '　リセット' + f.resetMin + '分' : '')),
@@ -1485,8 +1506,16 @@
       f.staff && f.staff !== 'その他' && !S.boot.staff.includes(f.staff) ? h('option', { value: f.staff, text: f.staff }) : null, // 設定にない名前（トレタから取り込んだ担当者など）も、そのまま見せる
       h('option', { value: 'その他', text: 'その他' }));
     staffSel.value = f.staff || '';
-    const ok = h('button', { class: 'blue', text: '確定', disabled: !f.staff, onclick: confirmSave });
-    staffSel.addEventListener('change', () => { f.staff = staffSel.value; ok.disabled = !f.staff; });
+    const ready = () => !!f.staff && (!renamed || !!f.nameAs);
+    const ok = h('button', { class: 'blue', text: '確定', disabled: !ready(), onclick: confirmSave });
+    staffSel.addEventListener('change', () => { f.staff = staffSel.value; ok.disabled = !ready(); });
+    if (renamed) {
+      const pick = (v, t, sub) => h('label', { class: 'chk' }, h('input', { type: 'radio', name: 'name-as', value: v, checked: f.nameAs === v, onchange: () => { f.nameAs = v; ok.disabled = !ready(); } }), h('span', null, t, h('div', { class: 'hint', text: sub })));
+      const samePhone = C.normPhone(f.phone) && C.normPhone(f.phone) === C.normPhone(f.customer.phone);
+      body.append(h('div', { class: 'name-as' }, h('b', { text: 'お名前が「' + sama(f.customer) + '」から変わっています。どちらですか？' }),
+        pick('other', '別の方に替わった（幹事さんの交代など）', 'この予約だけを新しい方につなぎます。前の方の登録と過去の来店は、そのまま残ります。' + (samePhone ? '携帯番号が前の方と同じです。新しい方の番号が分かれば「戻る」で直してください。' : '')),
+        pick('same', '同じ方のお名前を書き直しただけ', 'お客様の登録のお名前も直ります（過去の来店の表示も変わります）。')));
+    }
     foot.append(fld('担当者', staffSel), S.boot.staff.length ? '' : h('p', { class: 'hint', text: '担当者の名前は「設定」の「お店・テーブル・コース」で足せます。' }), h('div', { class: 'row2' }, h('button', { class: 'primary-line', text: '戻る', onclick: () => { P.step = 'form'; renderPanel(); renderTime(); } }), ok));
   }
   async function confirmSave() {
@@ -1528,7 +1557,7 @@
         try { const x = await api('PUT', '/reservations/' + r.id + '/status', { status: s }); P.r = x.reservation; toast(label + 'にしました'); await loadDay(); P.r = S.day.find((y) => y.id === r.id) || x.reservation; renderPanel(); } catch (e) { fail(e); }
       } }));
     }
-    body.append(stRow, h('div', { class: 'hist' }, r.history.slice().reverse().map((x) => h('div', { text: stamp(x.t) + ' ' + EV[x.type] + (x.staff ? '（' + x.staff + '）' : '') }))));
+    body.append(stRow, historyBox(r));
     foot.append(h('div', { class: 'row2' },
       h('button', { class: 'danger', text: '削除', onclick: async () => {
         if (!(await ask('予約を削除します', '#' + r.no + ' ' + r.date + ' ' + r.time + ' の予約を削除します。元に戻せません。\nキャンセルの記録を残したい時は「予約取消」を押してください。', { ok: '削除する' }))) return;

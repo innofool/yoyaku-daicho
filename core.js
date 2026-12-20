@@ -3,6 +3,8 @@
 // 保存や暗号化はしない（vault.js の役目）。iPadのブラウザでも、試験用のNodeでも同じものが動く。
 (function (root) {
   const STATUSES = ['booked', 'seated', 'left', 'cancel', 'noshow'];
+  const STATUS_NAME = { booked: '予約', seated: '来店中', left: '退店', cancel: '予約取消', noshow: 'No Show' }; // 変更履歴に残す時の名前
+  const GONE = '（消去済み）'; // お客様の情報を消した後、変更履歴に残す文字
   const ACTIVE = new Set(['booked', 'seated', 'left']);
   const VISITED = new Set(['seated', 'left']);
   const SOURCES = ['電話', 'ウォークイン', 'ネット予約', 'LINE', 'その他'];
@@ -961,7 +963,18 @@
       if (i < 0) throw bad('お客様が見つかりません', 404);
       const no = this.db.customers[i].no;
       this.db.customers.splice(i, 1);
-      for (const r of this.db.reservations) if (r.customerId === id) { r.customerId = null; r.memo = ''; }
+      for (const r of this.db.reservations) {
+        const mine = r.customerId === id;
+        if (mine) { r.customerId = null; r.memo = ''; }
+        // 変更履歴に残ったお名前・携帯番号・メモも消す（幹事さんの交代で、今は別の方の予約でも）
+        for (const ev of r.history) {
+          if (!ev.diff || !(mine || ev.c.includes(id))) continue;
+          for (const x of ev.diff) {
+            if (x[0] === 'メモ') { x[1] = x[1] && GONE; x[2] = x[2] && GONE; }
+            else if (x[0] === 'ご予約者' || x[0] === '携帯番号') for (const i2 of [0, 1]) if (ev.c[i2] === id) x[i2 + 1] = x[i2 + 1] && GONE;
+          }
+        }
+      }
       this._log('お客様の情報を消去', 'No.' + no);
       this.changed();
       return { ok: true };
@@ -1060,7 +1073,10 @@
       }
       let imps = impsOf(keep);
       for (const o of others) {
-        for (const r of this.db.reservations) if (r.customerId === o.id) { r.customerId = keep.id; r.updatedAt = now; moved++; }
+        for (const r of this.db.reservations) {
+          if (r.customerId === o.id) { r.customerId = keep.id; r.updatedAt = now; moved++; }
+          for (const ev of r.history) if (ev.c && ev.c.includes(o.id)) ev.c = ev.c.map((x) => (x === o.id ? keep.id : x));
+        }
         if (!keep.lastName && !keep.firstName && (o.lastName || o.firstName)) Object.assign(keep, { lastName: o.lastName || '', firstName: o.firstName || '' });
         if (!keep.lastKana && !keep.firstKana && (o.lastKana || o.firstKana)) Object.assign(keep, { lastKana: o.lastKana || '', firstKana: o.firstKana || '' });
         // 携帯番号：残す方にない番号は、空いている欄に入れる
@@ -1326,13 +1342,12 @@
         const cur = v.toretaResId ? byRes.get(v.toretaResId) : null;
         try {
           const out = this.saveReservation({
-            date: at.d, time: at.t, stayMin, resetMin: cur ? cur.resetMin : slot.reset, ...input, tableIds, courses, source, memo, tags,
+            date: at.d, time: at.t, stayMin, resetMin: cur ? cur.resetMin : slot.reset, ...input, tableIds, courses, extCourses, source, memo, tags,
             staff: v.staff || (cur && cur.staff) || '', status, allowOverlap: true, // ファイルの担当者が空の時は、台帳で入れた担当者を消さない
             ...(customerId ? { customerId } : cur ? {} : { customerId: null }),
           }, cur ? cur.id : undefined);
           const r = out.saved;
           r.src = 'toreta';
-          if (extCourses.length) r.extCourses = extCourses; else delete r.extCourses;
           if (v.toretaResId) { r.toretaId = v.toretaResId; byRes.set(v.toretaResId, r); }
           const rec = dateTimeIn(v.receivedAt);
           if (!cur && rec) r.createdAt = rec.d + 'T' + (rec.t || '00:00') + ':00+09:00';
@@ -1412,11 +1427,38 @@
       return { busy: [...busy], suggest: fits.length ? fits[0].t.id : null };
     }
 
+    // ---------- 予約の変更履歴 ----------
+    // その時の予約の内容を文字にする。変更の前と後で比べ、違う所だけを履歴に残す
+    // （後でテーブルやコースの名前を変えても、履歴は変更した時の名前のまま読める）
+    _snap(r) {
+      const d = this.db, c = r.customerId ? d.customers.find((x) => x.id === r.customerId) : null;
+      const range = (a, b) => (a != null && a !== b ? a + '-' : '') + b + '名';
+      const courses = [...r.courses.map((x) => [(d.courses.find((k) => k.id === x.courseId) || {}).name, x.count]), ...(r.extCourses || []).map((x) => [x.name, x.count])]
+        .filter(([n]) => n).map(([n, k]) => n + (k ? ' ' + k + '名' : '')).join('、');
+      return {
+        cid: r.customerId || '',
+        v: {
+          'ご予約者': c ? c.name || c.kana || '' : '', '携帯番号': c ? [c.phone, c.phone2].filter(Boolean).join(' / ') : '',
+          '来店日時': r.date.replace(/-/g, '/') + ' ' + r.time + '〜' + toTime(toMin(r.time) + r.stayMin),
+          '人数': range(r.guestsMin, r.guests) + (r.kids ? '（お子様' + range(r.kidsMin, r.kids) + '）' : ''),
+          'テーブル': r.tableIds.map((t) => (d.tables.find((x) => x.id === t) || {}).name).filter(Boolean).join('、'),
+          'コース': courses, '予約タグ': r.tags.join('、'), 'メモ': str(r.memo, 200), '予約経路': r.source || '', '担当者': r.staff || '',
+          '自由項目': r.free || '', '時間制限': r.timeLimit ? 'あり' : 'なし', 'リセットタイム': (r.resetMin || 0) + '分', '状態': STATUS_NAME[r.status] || r.status,
+        },
+      };
+    }
+    // 違う所だけを [項目, 前, 後] で返す。c は前と後のお客様（お客様の情報を消す時に、履歴からも消すため）
+    _diff(a, b) {
+      const diff = Object.keys(b.v).filter((k) => a.v[k] !== b.v[k]).map((k) => [k, a.v[k], b.v[k]]);
+      return { diff, c: [a.cid, b.cid] };
+    }
+
     saveReservation(input, id) {
       const d = this.db;
       const now = new Date().toISOString();
       const cur = id ? d.reservations.find((x) => x.id === id) : null;
       if (id && !cur) throw bad('予約が見つかりません', 404);
+      const before = cur ? this._snap(cur) : null; // お客様の登録も書き換わることがあるので、先に控える
       const date = str(input.date, 10), time = str(input.time, 5);
       if (!isDate(date)) throw bad('日付が正しくありません');
       if (!isTime(time)) throw bad('時刻が正しくありません');
@@ -1473,6 +1515,9 @@
         tags: Array.isArray(input.tags) ? [...new Set(input.tags.map((t) => str(t, 20)).filter(Boolean))].slice(0, 20) : (cur && cur.tags) || [],
         free, createdAt: cur ? cur.createdAt : now, updatedAt: now, history: cur ? cur.history : [],
       };
+      // トレタのコース名（台帳の設定にないもの）。取り込みの時だけ入れ替え、ふつうの変更では今のまま残す
+      const ext = Array.isArray(input.extCourses) ? input.extCourses : cur && cur.extCourses;
+      if (ext && ext.length) res.extCourses = ext;
       if (!input.allowOverlap) { const conflicts = this._conflicts(res); if (conflicts.length) return { conflicts }; }
 
       // お客様とのひも付け（携帯番号が「0000」はウォークイン）
@@ -1503,8 +1548,12 @@
       }
 
       if (!cur) res.no = ++d.seq.reservation;
-      res.history = [...res.history, { t: now, type: cur ? (status === 'cancel' || status === 'noshow' ? 'cancel' : 'change') : 'new', staff: res.staff }];
-      if (cur) Object.assign(cur, res); else d.reservations.push(res);
+      const ev = { t: now, type: cur ? (status === 'cancel' || status === 'noshow' ? 'cancel' : 'change') : 'new', staff: res.staff };
+      if (this._bulk) ev.by = 'toreta';
+      if (before) Object.assign(ev, this._diff(before, this._snap(res)));
+      // 同じ内容のファイルを取り込み直しただけの時は、履歴を増やさない
+      if (!(this._bulk && cur && !ev.diff.length)) res.history = [...res.history, ev];
+      if (cur) { if (!res.extCourses) delete cur.extCourses; Object.assign(cur, res); } else d.reservations.push(res);
       // まとめて取り込む時は、1件ずつの記録と画面用の形づくりを省く（何千件でも速く終わるように）
       if (this._bulk) { this._stats = null; return { reservation: { id: res.id }, saved: cur || res }; }
       this._log(cur ? '予約を変更' : '予約を登録', '#' + res.no + ' ' + res.date + ' ' + res.time);
@@ -1516,12 +1565,13 @@
       const r = this.db.reservations.find((x) => x.id === id);
       if (!r) throw bad('予約が見つかりません', 404);
       if (!STATUSES.includes(status)) throw bad('状態が正しくありません');
-      const was = r.status;
+      const was = r.status, before = this._snap(r);
       r.status = status;
       r.updatedAt = new Date().toISOString();
+      const ev = (type) => ({ t: r.updatedAt, type, staff: str(staff, 30) || r.staff, ...this._diff(before, this._snap(r)) });
       // 受付履歴：取消・無断はキャンセル、取消から戻した時は変更として残す（来店・退店は残さない）
-      if ((status === 'cancel' || status === 'noshow') && ACTIVE.has(was)) r.history.push({ t: r.updatedAt, type: 'cancel', staff: str(staff, 30) || r.staff });
-      else if (status === 'booked' && !ACTIVE.has(was)) r.history.push({ t: r.updatedAt, type: 'change', staff: str(staff, 30) || r.staff });
+      if ((status === 'cancel' || status === 'noshow') && ACTIVE.has(was)) r.history.push(ev('cancel'));
+      else if (status !== was && !ACTIVE.has(was)) r.history.push(ev('change'));
       this._log('予約の状態を変更', '#' + r.no + ' ' + r.date + ' ' + r.time + ' → ' + status);
       this.changed();
       return { reservation: this._resOut(r) };
@@ -1549,7 +1599,7 @@
         for (const r of this.db.reservations) for (const ev of r.history) if (!tab || tab === 'all' || ev.type === tab) rows.push({ ev, r });
       }
       rows.sort((a, b) => (b.ev.t || '').localeCompare(a.ev.t || ''));
-      return { total: rows.length, rows: rows.slice(0, limit).map(({ ev, r }) => ({ t: ev.t, type: ev.type, staff: ev.staff || '', reservation: this._resOut(r) })) };
+      return { total: rows.length, rows: rows.slice(0, limit).map(({ ev, r }) => ({ t: ev.t, type: ev.type, staff: ev.staff || '', diff: ev.diff || null, reservation: this._resOut(r) })) };
     }
 
     search(q, limit) {

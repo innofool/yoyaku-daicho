@@ -196,7 +196,17 @@ hr.thin { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .st-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 10px; }
 .st-row button { padding: 8px 4px; font-size: 12px; }
 .st-row button.on { background: #4b5563; color: #fff; border-color: #4b5563; }
-.hist { font-size: 11px; color: var(--muted); margin-top: 10px; }
+.hist { font-size: 12px; color: var(--muted); margin-top: 12px; }
+.hist-t { font-weight: 700; color: #374151; margin-bottom: 4px; }
+.hist-e { border-top: 1px solid var(--line); padding: 6px 0; }
+.df { display: flex; gap: 8px; margin: 3px 0 0 4px; color: #374151; overflow-wrap: anywhere; }
+.df > span:last-child { min-width: 0; white-space: pre-wrap; }
+.df .df-k { flex: none; min-width: 64px; color: var(--muted); }
+.df-a { color: var(--muted); text-decoration: line-through; }
+.rc-diff { font-size: 12px; margin-top: 4px; }
+@media (max-width: 700px) { .rc-diff .df { display: block; margin-left: 0; } .rc-diff .df-k { display: block; font-size: 11px; } }
+.name-as { border: 2px solid #f59e0b; border-radius: 6px; background: #fffbeb; padding: 10px; margin-top: 12px; display: grid; gap: 8px; }
+.name-as .chk { align-items: flex-start; }
 
 /* 表 */
 .table-wrap { background: #fff; border: 1px solid var(--line); border-radius: 4px; overflow: auto; }
