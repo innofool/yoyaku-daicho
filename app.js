@@ -335,6 +335,7 @@
         if (!(await openAccountLedger())) return;
         if (r.offline) toast('インターネットにつながっていないため、この端末の中の台帳で開きました。つながると自動でそろえます');
       }, [link('パスワードを忘れた', () => { G.email = acct.email; gateScreen('reset1'); }), link('この端末からログアウト', gateLogout)]);
+      gateBio(box);
     } else if (name === 'signup1') {
       const [le, e] = emailIn();
       form([h('p', { class: 'hint', text: 'IDにするメールアドレスを入れてください。確認コードを送ります。パスワードを忘れた時の再設定のメールも、ここに届きます。' }), le], '確認コードを送る', async () => {
@@ -403,6 +404,33 @@
     } else if (name === 'loading') {
       box.append(h('p', { class: 'hint', text: '台帳を受け取っています…' }));
     }
+  }
+  // ロックの画面の「指紋・顔で開く」（この端末でオンにしてある時だけ出す）
+  async function gateBio(box) {
+    let st;
+    try { st = await acct.bioState(); } catch (e) { return; }
+    if (!st.on || !box.isConnected) return;
+    const err = h('p', { class: 'err', role: 'alert' });
+    const wrap = h('div', { class: 'gate-bio' });
+    if (st.expired) {
+      wrap.append(h('p', { class: 'gate-msg', text: '前にパスワードを入れてから30日たちました。安全のため、今回はパスワードで開いてください。開くと、また指紋・顔で開けます。' }));
+      box.prepend(wrap);
+      return;
+    }
+    const btn = h('button', { type: 'button', class: 'primary gate-bio-btn', text: '指紋・顔で開く', onclick: async () => {
+      err.textContent = ''; btn.disabled = true; btn.textContent = '確かめています…';
+      try {
+        const r = await acct.unlockBio(); G.msg = '';
+        if (!(await openAccountLedger())) return;
+        if (r.offline) toast('インターネットにつながっていないため、この端末の中の台帳で開きました。つながると自動でそろえます');
+      } catch (x) {
+        err.textContent = x.code === 'offline' ? 'インターネットにつながっていません。つながってから、もう一度お試しください。' : x.message;
+        if (/^bio_(revoked|expired)$/.test(x.code) || x.code === 'no_bio') { btn.remove(); or.remove(); }
+      } finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = '指紋・顔で開く'; } }
+    } });
+    const or = h('p', { class: 'hint gate-or', text: 'または、パスワードで開く' });
+    wrap.append(btn, err, or);
+    box.prepend(wrap);
   }
   // 緊急キット（印刷用）。1枚目はお店で保管、2枚目は信頼できる人に預ける。パスワードは書かない
   function printKit(email, codes) {
@@ -2401,6 +2429,39 @@
         h('dt', { text: 'まだ送れていない変更' }), h('dd', { text: n ? n + '件（インターネットにつながると自動で送ります）' : 'ありません' })),
       h('div', { class: 'actions' }, h('button', { type: 'button', text: '今すぐそろえる', onclick: run(async () => { await syncNow(); toast(SY.err ? 'そろえられませんでした' : 'そろえました', !!SY.err); renderSecurityAccount().catch(fail); }) })));
 
+    // 指紋・顔で開く（この端末だけ）
+    const bioPanel = panel('指紋・顔で開く（この端末だけ）', h('p', { class: 'hint', text: '確かめています…' }));
+    (async () => {
+      const [ok, st] = await Promise.all([acct.bioAvailable(), acct.bioState()]);
+      const kids = [h('h3', { text: '指紋・顔で開く（この端末だけ）' })];
+      const note = h('p', { class: 'hint', text: 'ロックを開く時に、パスワードの代わりに指紋や顔で開けます。安全のため、' + A.BIO_DAYS + '日に1回はパスワードを求めます。パスワードを変えた時・この端末からログアウトした時・端末の一覧から外した時は、自動で切れます。指紋や顔が合わない時は端末の暗証番号でも開けるため、端末の暗証番号をスタッフと共有している端末ではオンにしないでください。' });
+      if (st.on) {
+        kids.push(h('dl', { class: 'kvs' },
+          h('dt', { text: '今の状態' }), h('dd', { text: 'オン（' + new Date(st.since).toLocaleDateString('ja-JP') + 'から）' }),
+          h('dt', { text: '次にパスワードが要る日' }), h('dd', { text: st.expired ? '今（次に開く時はパスワードで）' : new Date(st.until).toLocaleDateString('ja-JP') + 'ごろ（それまでにパスワードで開くと、そこから' + A.BIO_DAYS + '日のびます）' })),
+        note,
+        h('div', { class: 'actions' }, h('span', { class: 'sep' }), h('button', { type: 'button', text: 'オフにする', onclick: run(async () => {
+          await acct.disableBio(); L._log('指紋・顔で開くをオフ'); await persist();
+          toast('オフにしました。端末の「パスワード」の設定に残った鍵（OMOTENASI予約）は、そこから消せます');
+          renderSecurityAccount().catch(fail);
+        }) })));
+      } else if (!ok) {
+        kids.push(h('p', { class: 'hint', text: 'この端末（このブラウザ）では使えません。新しめのiPhone・iPad・Mac・Androidで、指紋や顔の確認をオンにしていると使えます。' }));
+      } else {
+        const bp = pw('今のパスワード');
+        kids.push(note, h('p', { class: 'hint', text: 'オンにすると、端末が「パスキーを保存しますか」と聞いてきます。「続ける」や「保存」を押し、指紋か顔で確かめてください。' }),
+          h('div', { class: 'row' }, lab('今のパスワード（確かめのため）', bp)),
+          h('div', { class: 'actions' }, h('span', { class: 'sep' }), h('button', { class: 'primary', type: 'button', text: 'オンにする', onclick: run(async () => {
+            if (!bp.value) throw new Error('今のパスワードを入れてください');
+            await acct.enableBio(bp.value); bp.value = '';
+            L._log('指紋・顔で開くをオン'); await persist();
+            toast('オンにしました。次からは、ロックの画面で「指紋・顔で開く」を押してください');
+            renderSecurityAccount().catch(fail);
+          }) })));
+      }
+      bioPanel.replaceChildren(...kids);
+    })().catch((e) => { bioPanel.replaceChildren(h('h3', { text: '指紋・顔で開く（この端末だけ）' }), h('p', { class: 'hint', text: e.message })); });
+
     const o = pw(), n1 = pw(), n2 = pw();
     const pwPanel = panel('パスワードを変える',
       h('div', { class: 'row' }, lab('今のパスワード', o), lab('新しいパスワード（' + A.MIN_PASS + '文字以上）', n1), lab('もう一度', n2)),
@@ -2410,7 +2471,8 @@
         await acct.changePassword(o.value, n1.value);
         L._log('パスワードを変更'); await persist();
         o.value = n1.value = n2.value = '';
-        toast('パスワードを変えました。ほかの端末では新しいパスワードで開き直してください');
+        toast('パスワードを変えました。ほかの端末では新しいパスワードで開き直してください（指紋・顔で開く設定は、オンにし直してください）');
+        renderSecurityAccount().catch(fail);
       }) })));
 
     const rp = pw('今のパスワード'), rcOut = h('div');
@@ -2512,7 +2574,7 @@
           await saving.catch(() => {}); await syncNow().catch(() => {});
           if (await gateLogout()) { L = null; base = null; clearInterval(SY.every); clearTimeout(SY.timer); showSync(); }
         }) })));
-    box.append(info, pwPanel, rcPanel, devPanel, bPanel, lPanel, lockPanel);
+    box.append(info, bioPanel, pwPanel, rcPanel, devPanel, bPanel, lPanel, lockPanel);
   }
 
   async function renderSecurity() {

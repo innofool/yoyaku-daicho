@@ -346,6 +346,10 @@ hr.thin { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .gate-acct .err { margin: 0; }
 .gate-who { margin: 0; font-weight: 700; word-break: break-all; }
 .gate-msg { margin: 0; padding: 8px 10px; background: var(--blue-weak); border-radius: 6px; font-size: 13px; }
+.gate-bio { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+.gate-bio-btn { width: 100%; min-height: 48px; font-size: 16px; }
+.gate-bio .err:empty { display: none; }
+.gate-or { margin: 0; text-align: center; }
 .gate-links { display: flex; flex-wrap: wrap; gap: 4px 16px; justify-content: space-between; }
 .linkbtn { background: none; border: none; padding: 6px 0; color: var(--blue); font-size: 13px; }
 .gate-rc { display: grid; gap: 10px; }

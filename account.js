@@ -99,6 +99,25 @@
     return subtle().deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: unb64(deviceSecret), info: te.encode('yoyaku-device') }, devKey, { name: 'AES-GCM', length: 256 }, false, ['wrapKey', 'unwrapKey']);
   }
 
+  // ---------- 指紋・顔で開く（この端末だけ） ----------
+  // 端末の指紋・顔の確認（パスキー）が出す「その端末にしか作れない値」（PRF）から包む鍵を作り、
+  // 台帳の鍵をこの端末の中だけで包んでおく。受け口には何も送らない。
+  // ・前にパスワードを入れてから30日たったら、パスワードを求める
+  // ・パスワードが変わった・この端末が外された・ログアウトした時は使えなくなる（もう一度オンにする）
+  const BIO_DAYS = 30;
+  const BIO_INFO = te.encode('yoyaku-bio');
+  async function bioKey(out) {
+    const hk = await subtle().importKey('raw', out, 'HKDF', false, ['deriveKey']);
+    return subtle().deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: HK_SALT, info: BIO_INFO }, hk, { name: 'AES-GCM', length: 256 }, false, ['wrapKey', 'unwrapKey']);
+  }
+  const u8 = (x) => (x instanceof Uint8Array ? x : ArrayBuffer.isView(x) ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : new Uint8Array(x));
+  function bioError(e) {
+    if (e && e.status) return e;
+    if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError')) return bad('指紋・顔の確認が取り消されたか、時間切れになりました。パスワードでも開けます', 400, 'bio_cancel');
+    if (e && e.name === 'InvalidStateError') return bad('この端末には、もう指紋・顔の鍵があります。いったんオフにしてから、もう一度お試しください', 400, 'bio_state');
+    return bad('この端末では、指紋・顔で開く機能を使えません（' + ((e && e.name) || 'エラー') + '）', 400, 'bio_unsupported');
+  }
+
   // ---------- 中身の暗号化（圧縮してから） ----------
   async function gz(u8, compress) {
     if (typeof CompressionStream === 'undefined') return null;
@@ -308,6 +327,7 @@
       await this._adopt(r, email, dkExt);
       this.dk = r.deviceSecret ? await unwrap(r.wrappedPw, m.kek, false) : dkExt;
       await this.s.set('guard', { fails: 0, until: 0 });
+      await this._bioPassed();
     }
 
     // ふだん開く時（ロックを外す）。まず端末の中で確かめ、つながれば受け口でも確かめる
@@ -323,14 +343,14 @@
       catch (e) {
         if (e.code !== 'offline') throw e;
         if (!local) { await this._failed(); throw bad('パスワードが違います（インターネットにつながっていません）', 403); }
-        this.dk = local; await this.s.set('guard', { fails: 0, until: 0 });
+        this.dk = local; await this.s.set('guard', { fails: 0, until: 0 }); await this._bioPassed();
         return { offline: true };
       }
       const m2 = pre.salt === st.salt && pre.iter === st.iter ? m : await master(pass, pre.salt, pre.iter);
       let r;
       try { r = await this.call('POST', '/auth/login', { email: st.email, authKey: m2.authKey, deviceId: st.wrappedDev ? st.deviceId : undefined, deviceName: deviceName() }, { timeout: 10000 }); }
       catch (e) {
-        if (e.code === 'offline' && local) { this.dk = local; await this.s.set('guard', { fails: 0, until: 0 }); return { offline: true }; }
+        if (e.code === 'offline' && local) { this.dk = local; await this.s.set('guard', { fails: 0, until: 0 }); await this._bioPassed(); return { offline: true }; }
         if (e.code === 'bad_login') {
           await this._failed();
           throw bad(local ? 'パスワードが変更されています。新しいパスワードを入れてください' : 'パスワードが違います', 403);
@@ -342,9 +362,107 @@
       await this._adopt(r, st.email, dkExt);
       this.dk = r.deviceSecret ? await unwrap(r.wrappedPw, m2.kek, false) : dkExt;
       await this.s.set('guard', { fails: 0, until: 0 });
+      await this._bioPassed();
       return { offline: false };
     }
     lock() { this.dk = null; }
+
+    // ---------- 指紋・顔で開く ----------
+    _cred() { return this.cred || (root.navigator && root.navigator.credentials) || null; }
+    _now() { return this.now ? this.now() : Date.now(); }
+    // この端末で使えそうか（使えるかどうかは、最後はオンにする時に分かる）
+    async bioAvailable() {
+      if (this.cred) return true;
+      const P = root.PublicKeyCredential;
+      if (!P || !this._cred() || !root.isSecureContext) return false;
+      try {
+        if (P.getClientCapabilities) { const c = await P.getClientCapabilities(); if (c && c['extension:prf'] === false) return false; }
+        return !!(P.isUserVerifyingPlatformAuthenticatorAvailable && await P.isUserVerifyingPlatformAuthenticatorAvailable());
+      } catch (e) { return false; }
+    }
+    // 画面に出す状態：{ on, until（パスワードが要る日時）, expired }
+    async bioState() {
+      const b = await this.s.get('bio');
+      if (!b || !this.st || b.email !== this.st.email || b.accountId !== this.st.accountId) return { on: false };
+      const until = b.pwAt + BIO_DAYS * 86400000;
+      return { on: true, until, expired: this._now() >= until, since: b.at };
+    }
+    // パスワードで開けた時：30日の数え直し。パスワードが変わっていたら使えなくする
+    async _bioPassed() {
+      const b = await this.s.get('bio');
+      if (!b) return;
+      if (!this.st || b.email !== this.st.email || b.accountId !== this.st.accountId || b.keyVer !== this.st.keyVer) { await this.s.del('bio'); return; }
+      b.pwAt = this._now(); await this.s.set('bio', b);
+    }
+    async _bioOut(credId, salt) {
+      let a;
+      try {
+        a = await this._cred().get({ publicKey: { challenge: rand(32), allowCredentials: [{ type: 'public-key', id: credId }], userVerification: 'required', timeout: 120000, extensions: { prf: { eval: { first: salt } } } } });
+      } catch (e) { throw bioError(e); }
+      const r = a && a.getClientExtensionResults ? a.getClientExtensionResults() : {};
+      const out = r.prf && r.prf.results && r.prf.results.first;
+      if (!out) throw bad('この端末（または鍵を保存した場所）では、指紋・顔で開く機能を使えません', 400, 'bio_unsupported');
+      return u8(out);
+    }
+    // オンにする：今のパスワードを確かめ、指紋・顔の鍵（パスキー）を作って、台帳の鍵を包む
+    async enableBio(password) {
+      const st = this.st;
+      if (!st) throw bad('ログインしてください', 401, 'login');
+      if (!this._cred()) throw bad('この端末では、指紋・顔で開く機能を使えません', 400, 'bio_unsupported');
+      const g = await this._guard();
+      if (this._now() < g.until) throw bad('続けて間違えたため、' + Math.ceil((g.until - this._now()) / 1000) + '秒待ってください', 429);
+      const m = await master(String(password || ''), st.salt, st.iter);
+      const dkExt = await tryUnwrap(st.wrappedPw, m.kek, true);
+      if (!dkExt) { await this._failed(); throw bad('パスワードが違います', 403); }
+      await this.s.set('guard', { fails: 0, until: 0 });
+      const salt = rand(32);
+      let c;
+      try {
+        c = await this._cred().create({ publicKey: {
+          rp: { name: 'OMOTENASI予約' },
+          user: { id: rand(16), name: st.email, displayName: 'OMOTENASI予約（' + st.email + '）' },
+          challenge: rand(32),
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+          authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'preferred', userVerification: 'required' },
+          timeout: 120000, attestation: 'none',
+          extensions: { prf: { eval: { first: salt } } },
+        } });
+      } catch (e) { throw bioError(e); }
+      if (!c) throw bad('指紋・顔の鍵を作れませんでした', 400, 'bio_cancel');
+      const ext = c.getClientExtensionResults ? c.getClientExtensionResults() : {};
+      if (!ext.prf || ext.prf.enabled === false) throw bad('この端末（または鍵を保存した場所）では、指紋・顔で開く機能を使えません。作った鍵は、端末の「パスワード」の設定から消せます', 400, 'bio_unsupported');
+      const credId = u8(c.rawId);
+      // 作った時に値をもらえない端末では、もう一度だけ指紋・顔で確かめてもらう
+      const out = ext.prf.results && ext.prf.results.first ? u8(ext.prf.results.first) : await this._bioOut(credId, salt);
+      const key = await bioKey(out), wrapped = await wrap(dkExt, key);
+      if (!(await tryUnwrap(wrapped, key, false))) throw bad('指紋・顔の鍵を確かめられませんでした');
+      const now = this._now();
+      await this.s.set('bio', { email: st.email, accountId: st.accountId, keyVer: st.keyVer, credId: b64(credId), salt: b64(salt), wrapped, pwAt: now, at: now });
+    }
+    async disableBio() { await this.s.del('bio'); }
+    // 指紋・顔で開く。つながれば、パスワードが変わっていないか・この端末が外されていないかを受け口で確かめる
+    async unlockBio() {
+      const st = this.st;
+      if (!st) throw bad('ログインしてください', 401, 'login');
+      const b = await this.s.get('bio');
+      if (!b || b.email !== st.email || b.accountId !== st.accountId) throw bad('この端末では、指紋・顔で開く設定がオフです', 400, 'no_bio');
+      const g = await this._guard();
+      if (this._now() < g.until) throw bad('続けて間違えたため、' + Math.ceil((g.until - this._now()) / 1000) + '秒待ってください', 429);
+      if (this._now() >= b.pwAt + BIO_DAYS * 86400000) throw bad('前にパスワードを入れてから' + BIO_DAYS + '日たちました。安全のため、パスワードで開いてください（開くと、また指紋・顔で開けます）', 403, 'bio_expired');
+      const out = await this._bioOut(unb64(b.credId), unb64(b.salt));
+      const dk = await tryUnwrap(b.wrapped, await bioKey(out), false);
+      if (!dk) { await this.s.del('bio'); throw bad('指紋・顔の鍵が合いませんでした。パスワードで開いてから、もう一度オンにしてください', 403, 'bio_revoked'); }
+      let me;
+      try { me = await this.call('GET', '/me', undefined, { auth: true, timeout: 6000 }); }
+      catch (e) {
+        if (e.code === 'offline') { this.dk = dk; return { offline: true }; }
+        if (e.status === 401) { await this.s.del('bio'); throw bad('パスワードが変わったか、この端末が外されました。パスワードで開いてください', 401, 'bio_revoked'); }
+        throw e;
+      }
+      if (me.keyVer !== b.keyVer || me.accountId !== st.accountId) { await this.s.del('bio'); throw bad('パスワードが変わりました。新しいパスワードで開いてください', 401, 'bio_revoked'); }
+      this.dk = dk;
+      return { offline: false };
+    }
 
     async changePassword(oldPass, newPass) {
       checkPass(newPass);
@@ -356,6 +474,7 @@
       const r = await this.call('POST', '/auth/password', { oldAuthKey: mo.authKey, salt, iter: ITER, authKey: mn.authKey, wrappedPw }, { auth: true });
       Object.assign(st, { salt, iter: ITER, wrappedPw, keyVer: r.keyVer });
       await this._saveSt();
+      await this._bioPassed(); // パスワードが変わったので、指紋・顔で開く設定は切れる
     }
     async newRecoveryCode(password, slot) {
       const st = this.st;
@@ -394,6 +513,7 @@
       this.dk = await unwrap(r.wrappedPw, m.kek, false);
       this.reset = null;
       await this.s.set('guard', { fails: 0, until: 0 });
+      await this._bioPassed(); // 再設定でパスワードが変わったので、指紋・顔で開く設定は切れる
     }
 
     async devices() { return (await this.call('GET', '/devices', undefined, { auth: true })).devices; }
@@ -523,7 +643,7 @@
     return unseal(dk, j.data, 'yoyaku-backup');
   }
 
-  const api = { Account, openBackup, indexDb, diffDb, applyOps, splitOp, newRecoveryCode, normRecovery, normEmail, keepDays, MIN_PASS, KEEP_DAILY, KEEP_MONTHLY };
+  const api = { Account, openBackup, indexDb, diffDb, applyOps, splitOp, newRecoveryCode, normRecovery, normEmail, keepDays, MIN_PASS, KEEP_DAILY, KEEP_MONTHLY, BIO_DAYS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.YoyakuAccount = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);
