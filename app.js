@@ -325,15 +325,24 @@
       const [le, e] = emailIn(), [lp, p] = passIn();
       form([le, lp], 'ログイン', async () => {
         G.email = e.value;
-        await acct.login(e.value, p.value); p.value = '';
+        const pass = p.value;
+        await acct.login(e.value, pass); p.value = '';
+        if (await offerBio(pass, () => openAccountLedger())) return;
         await openAccountLedger();
       }, [link('パスワードを忘れた', () => { G.email = e.value; gateScreen('reset1'); }), link('はじめて使う（登録する）', () => { G.email = e.value; gateScreen('signup1'); })]);
     } else if (name === 'unlock') {
       const [lp, p] = passIn();
-      form([h('p', { class: 'gate-who', text: acct.email }), lp], '開く', async () => {
-        const r = await acct.unlock(p.value); p.value = ''; G.msg = '';
-        if (!(await openAccountLedger())) return;
-        if (r.offline) toast('インターネットにつながっていないため、この端末の中の台帳で開きました。つながると自動でそろえます');
+      // 端末（iPhoneの「パスワード」など）にパスワードを保存・自動入力してもらうための、見えないID欄
+      const who = h('input', { type: 'email', name: 'username', autocomplete: 'username', value: acct.email, readonly: true, tabindex: '-1', 'aria-hidden': 'true', class: 'vh' });
+      form([h('p', { class: 'gate-who', text: acct.email }), lp, who], '開く', async () => {
+        const pass = p.value;
+        const r = await acct.unlock(pass); p.value = ''; G.msg = '';
+        const next = async () => {
+          if (!(await openAccountLedger())) return;
+          if (r.offline) toast('インターネットにつながっていないため、この端末の中の台帳で開きました。つながると自動でそろえます');
+        };
+        if (await offerBio(pass, next)) return;
+        await next();
       }, [link('パスワードを忘れた', () => { G.email = acct.email; gateScreen('reset1'); }), link('この端末からログアウト', gateLogout)]);
       gateBio(box);
     } else if (name === 'signup1') {
@@ -401,14 +410,53 @@
         if (!(await openAccountLedger())) return;
         toast('パスワードを再設定しました。ほかの端末では、新しいパスワードで開き直してください');
       }, [link('はじめからやり直す', () => gateScreen('reset1'))]);
+    } else if (name === 'bioOffer') {
+      const err = h('p', { class: 'err', role: 'alert' });
+      let left = false;
+      const go = async (on) => {
+        if (left) return; left = true;
+        if (!on) { try { await acct.bioDecline(); } catch (e) { /* 聞く印が残せなくても開く */ } }
+        await extra.next();
+        if (on && L) { L._log('指紋・顔で開くをオン'); await persist(); toast('オンにしました。次からは、ロックの画面で「指紋・顔で開く」を押してください'); }
+      };
+      box.append(h('div', { class: 'gate-rc' },
+        h('h2', { text: '次から、指紋・顔で開けるようにしますか？' }),
+        h('p', { class: 'hint', text: '次からロックの画面で「指紋・顔で開く」を押すだけで開けます。安全のため、' + A.BIO_DAYS + '日に1回はパスワードを求めます。' }),
+        h('p', { class: 'hint', text: '押すと端末が「パスキーを保存しますか」と聞いてきます。「続ける」や「保存」を押し、指紋か顔で確かめてください。' }),
+        h('p', { class: 'warn-box', text: '指紋や顔が合わない時は、端末の暗証番号でも開けます。端末の暗証番号をスタッフと共有している端末では、「今はしない」を選んでください。' }),
+        err,
+        bioButton(extra.prep, 'オンにする（指紋・顔で確かめる）', err, () => go(true)),
+        h('div', { class: 'gate-links' }, h('button', { type: 'button', class: 'linkbtn', text: '今はしない（台帳を開く）', onclick: () => { extra.prep.dkExt = null; go(false).catch(fail); } }))));
     } else if (name === 'loading') {
       box.append(h('p', { class: 'hint', text: '台帳を受け取っています…' }));
     }
   }
+  // 指紋・顔の鍵を作るボタン。押してすぐに端末の確認を出す（間に時間がかかると、端末が確認を出さないことがある）
+  function bioButton(prep, label, err, onDone) {
+    const btn = h('button', { type: 'button', class: 'primary gate-bio-btn', text: label });
+    let step = 'create';
+    btn.onclick = () => {
+      err.textContent = ''; btn.disabled = true; touch();
+      const p = step === 'create' ? acct.enableBio(prep) : acct.finishBio(prep);
+      p.then(async (r) => {
+        if (r.needCheck) { step = 'check'; btn.textContent = 'もう一度、指紋・顔で確かめる'; btn.disabled = false; err.textContent = '鍵を作りました。仕上げに、もう一度だけ指紋か顔で確かめてください。'; return; }
+        btn.textContent = 'オンにしました'; await onDone();
+      }, (x) => { err.textContent = x.message; btn.disabled = false; if (x.code === 'bio_unsupported' || x.code === 'bio_prep') btn.remove(); });
+    };
+    return btn;
+  }
+  // パスワードで開いた直後：使える端末でオフなら「指紋・顔で開けるようにしますか」と聞く（聞いた時は true）
+  async function offerBio(pass, next) {
+    let prep = null;
+    try { if (await acct.bioShouldOffer()) prep = await acct.prepareBio(pass); } catch (e) { prep = null; }
+    if (!prep) return false;
+    G.msg = ''; gateScreen('bioOffer', { prep, next });
+    return true;
+  }
   // ロックの画面の「指紋・顔で開く」（この端末でオンにしてある時だけ出す）
   async function gateBio(box) {
-    let st;
-    try { st = await acct.bioState(); } catch (e) { return; }
+    let st, pre;
+    try { st = await acct.bioState(); pre = await acct.bioPrepare(); } catch (e) { return; }
     if (!st.on || !box.isConnected) return;
     const err = h('p', { class: 'err', role: 'alert' });
     const wrap = h('div', { class: 'gate-bio' });
@@ -419,14 +467,18 @@
     }
     const btn = h('button', { type: 'button', class: 'primary gate-bio-btn', text: '指紋・顔で開く', onclick: async () => {
       err.textContent = ''; btn.disabled = true; btn.textContent = '確かめています…';
+      const asked = acct.unlockBio(pre);
       try {
-        const r = await acct.unlockBio(); G.msg = '';
+        const r = await asked; G.msg = '';
         if (!(await openAccountLedger())) return;
         if (r.offline) toast('インターネットにつながっていないため、この端末の中の台帳で開きました。つながると自動でそろえます');
       } catch (x) {
         err.textContent = x.code === 'offline' ? 'インターネットにつながっていません。つながってから、もう一度お試しください。' : x.message;
         if (/^bio_(revoked|expired)$/.test(x.code) || x.code === 'no_bio') { btn.remove(); or.remove(); }
-      } finally { if (btn.isConnected) { btn.disabled = false; btn.textContent = '指紋・顔で開く'; } }
+      } finally {
+        if (btn.isConnected) { btn.disabled = false; btn.textContent = '指紋・顔で開く'; }
+        try { pre = await acct.bioPrepare(); } catch (e) { /* そのまま */ }
+      }
     } });
     const or = h('p', { class: 'hint gate-or', text: 'または、パスワードで開く' });
     wrap.append(btn, err, or);
@@ -456,7 +508,7 @@
   function nextOnEnterGate(f) {
     f.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || e.target.tagName !== 'INPUT' || e.target.type === 'checkbox') return;
-      const list = $$('input:not([type=checkbox])', f).filter((x) => x.offsetParent !== null), i = list.indexOf(e.target);
+      const list = $$('input:not([type=checkbox])', f).filter((x) => x.offsetParent !== null && !x.readOnly), i = list.indexOf(e.target);
       if (i >= 0 && i < list.length - 1) { e.preventDefault(); list[i + 1].focus(); }
     });
   }
@@ -2451,12 +2503,17 @@
         const bp = pw('今のパスワード');
         kids.push(note, h('p', { class: 'hint', text: 'オンにすると、端末が「パスキーを保存しますか」と聞いてきます。「続ける」や「保存」を押し、指紋か顔で確かめてください。' }),
           h('div', { class: 'row' }, lab('今のパスワード（確かめのため）', bp)),
-          h('div', { class: 'actions' }, h('span', { class: 'sep' }), h('button', { class: 'primary', type: 'button', text: 'オンにする', onclick: run(async () => {
+          h('div', { class: 'actions' }, h('span', { class: 'sep' }), h('button', { class: 'primary', type: 'button', text: '次へ', onclick: run(async () => {
             if (!bp.value) throw new Error('今のパスワードを入れてください');
-            await acct.enableBio(bp.value); bp.value = '';
-            L._log('指紋・顔で開くをオン'); await persist();
-            toast('オンにしました。次からは、ロックの画面で「指紋・顔で開く」を押してください');
-            renderSecurityAccount().catch(fail);
+            const prep = await acct.prepareBio(bp.value); bp.value = '';
+            const err = h('p', { class: 'err', role: 'alert' });
+            bioPanel.replaceChildren(h('h3', { text: '指紋・顔で開く（この端末だけ）' }),
+              h('p', { class: 'hint', text: 'パスワードを確かめました。下のボタンを押し、端末の「パスキーを保存しますか」で「続ける」や「保存」を押して、指紋か顔で確かめてください。' }),
+              err, h('div', { class: 'actions' }, bioButton(prep, '指紋・顔で確かめる', err, async () => {
+                L._log('指紋・顔で開くをオン'); await persist();
+                toast('オンにしました。次からは、ロックの画面で「指紋・顔で開く」を押してください');
+                renderSecurityAccount().catch(fail);
+              }), h('button', { type: 'button', text: 'やめる', onclick: () => { prep.dkExt = null; renderSecurityAccount().catch(fail); } })));
           }) })));
       }
       bioPanel.replaceChildren(...kids);

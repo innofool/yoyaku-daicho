@@ -394,18 +394,21 @@
       if (!this.st || b.email !== this.st.email || b.accountId !== this.st.accountId || b.keyVer !== this.st.keyVer) { await this.s.del('bio'); return; }
       b.pwAt = this._now(); await this.s.set('bio', b);
     }
-    async _bioOut(credId, salt) {
+    // 端末の指紋・顔の確認を出す。ボタンを押してすぐに呼ぶ（間に時間がかかると、端末が確認を出さないことがある）
+    _bioAsk(credId, salt) {
+      try { return Promise.resolve(this._cred().get({ publicKey: { challenge: rand(32), allowCredentials: [{ type: 'public-key', id: credId }], userVerification: 'required', timeout: 120000, extensions: { prf: { eval: { first: salt } } } } })); }
+      catch (e) { return Promise.reject(e); }
+    }
+    async _bioRead(p) {
       let a;
-      try {
-        a = await this._cred().get({ publicKey: { challenge: rand(32), allowCredentials: [{ type: 'public-key', id: credId }], userVerification: 'required', timeout: 120000, extensions: { prf: { eval: { first: salt } } } } });
-      } catch (e) { throw bioError(e); }
+      try { a = await p; } catch (e) { throw bioError(e); }
       const r = a && a.getClientExtensionResults ? a.getClientExtensionResults() : {};
       const out = r.prf && r.prf.results && r.prf.results.first;
       if (!out) throw bad('この端末（または鍵を保存した場所）では、指紋・顔で開く機能を使えません', 400, 'bio_unsupported');
       return u8(out);
     }
-    // オンにする：今のパスワードを確かめ、指紋・顔の鍵（パスキー）を作って、台帳の鍵を包む
-    async enableBio(password) {
+    // オンにする（1）今のパスワードを確かめ、台帳の鍵を取り出しておく（指紋・顔のボタンを押す前に済ませる）
+    async prepareBio(password) {
       const st = this.st;
       if (!st) throw bad('ログインしてください', 401, 'login');
       if (!this._cred()) throw bad('この端末では、指紋・顔で開く機能を使えません', 400, 'bio_unsupported');
@@ -415,43 +418,87 @@
       const dkExt = await tryUnwrap(st.wrappedPw, m.kek, true);
       if (!dkExt) { await this._failed(); throw bad('パスワードが違います', 403); }
       await this.s.set('guard', { fails: 0, until: 0 });
-      const salt = rand(32);
-      let c;
+      return { dkExt, salt: rand(32), credId: null, email: st.email };
+    }
+    // オンにする（2）指紋・顔の鍵（パスキー）を作る。ボタンを押してすぐに呼ぶ。
+    // 文字のパスワードを渡した時は（1）から続けて行う（試験用）。
+    // 戻り値 { done: true }、または作った時に値をもらえない端末では { needCheck: true }（もう一度押してもらい finishBio）
+    enableBio(prep) {
+      if (typeof prep === 'string') {
+        return this.prepareBio(prep).then((p) => this.enableBio(p).then((r) => (r.needCheck ? this.finishBio(p) : r)));
+      }
+      const st = this.st, cred = this._cred();
+      if (!st || !prep || !prep.dkExt || prep.email !== st.email) return Promise.reject(bad('もう一度パスワードを入れてください', 400, 'bio_prep'));
+      if (!cred) return Promise.reject(bad('この端末では、指紋・顔で開く機能を使えません', 400, 'bio_unsupported'));
+      let p;
       try {
-        c = await this._cred().create({ publicKey: {
+        p = Promise.resolve(cred.create({ publicKey: {
           rp: { name: 'OMOTENASI予約' },
           user: { id: rand(16), name: st.email, displayName: 'OMOTENASI予約（' + st.email + '）' },
           challenge: rand(32),
           pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
           authenticatorSelection: { authenticatorAttachment: 'platform', residentKey: 'preferred', userVerification: 'required' },
           timeout: 120000, attestation: 'none',
-          extensions: { prf: { eval: { first: salt } } },
-        } });
-      } catch (e) { throw bioError(e); }
+          extensions: { prf: { eval: { first: prep.salt } } },
+        } }));
+      } catch (e) { p = Promise.reject(e); }
+      return this._bioCreated(p, prep);
+    }
+    async _bioCreated(p, prep) {
+      let c;
+      try { c = await p; } catch (e) { throw bioError(e); }
       if (!c) throw bad('指紋・顔の鍵を作れませんでした', 400, 'bio_cancel');
       const ext = c.getClientExtensionResults ? c.getClientExtensionResults() : {};
       if (!ext.prf || ext.prf.enabled === false) throw bad('この端末（または鍵を保存した場所）では、指紋・顔で開く機能を使えません。作った鍵は、端末の「パスワード」の設定から消せます', 400, 'bio_unsupported');
-      const credId = u8(c.rawId);
-      // 作った時に値をもらえない端末では、もう一度だけ指紋・顔で確かめてもらう
-      const out = ext.prf.results && ext.prf.results.first ? u8(ext.prf.results.first) : await this._bioOut(credId, salt);
-      const key = await bioKey(out), wrapped = await wrap(dkExt, key);
+      prep.credId = u8(c.rawId);
+      if (!(ext.prf.results && ext.prf.results.first)) return { needCheck: true };
+      await this._bioSave(prep, u8(ext.prf.results.first));
+      return { done: true };
+    }
+    // オンにする（3）作った時に値をもらえなかった端末で、もう一度だけ指紋・顔で確かめる。ボタンを押してすぐに呼ぶ
+    finishBio(prep) {
+      if (!prep || !prep.credId) return Promise.reject(bad('はじめからやり直してください', 400, 'bio_prep'));
+      const p = this._bioAsk(prep.credId, prep.salt);
+      return this._bioRead(p).then((out) => this._bioSave(prep, out)).then(() => ({ done: true }));
+    }
+    async _bioSave(prep, out) {
+      const st = this.st;
+      const key = await bioKey(out), wrapped = await wrap(prep.dkExt, key);
       if (!(await tryUnwrap(wrapped, key, false))) throw bad('指紋・顔の鍵を確かめられませんでした');
       const now = this._now();
-      await this.s.set('bio', { email: st.email, accountId: st.accountId, keyVer: st.keyVer, credId: b64(credId), salt: b64(salt), wrapped, pwAt: now, at: now });
+      await this.s.set('bio', { email: st.email, accountId: st.accountId, keyVer: st.keyVer, credId: b64(prep.credId), salt: b64(prep.salt), wrapped, pwAt: now, at: now });
+      await this.s.del('bioAsk');
+      prep.dkExt = null; // 使い終わった鍵は手放す
     }
     async disableBio() { await this.s.del('bio'); }
+    // パスワードで開いた直後に「指紋・顔で開けるようにしますか」と聞くか（使える端末で、オフで、30日以内に「今はしない」を選んでいない）
+    async bioShouldOffer() {
+      if (!this.st || (await this.bioState()).on) return false;
+      const no = await this.s.get('bioAsk');
+      if (no && this._now() - no < BIO_DAYS * 86400000) return false;
+      return this.bioAvailable();
+    }
+    async bioDecline() { await this.s.set('bioAsk', this._now()); }
+    // ロックの画面を出した時に読んでおく（ボタンを押してすぐに指紋・顔の確認を出すため）
+    async bioPrepare() { return { b: await this.s.get('bio'), g: await this._guard() }; }
     // 指紋・顔で開く。つながれば、パスワードが変わっていないか・この端末が外されていないかを受け口で確かめる
-    async unlockBio() {
+    unlockBio(pre) {
+      if (!pre) return this.bioPrepare().then((x) => this.unlockBio(x));
+      const st = this.st, b = pre.b, g = pre.g;
+      if (!st) return Promise.reject(bad('ログインしてください', 401, 'login'));
+      if (!b || b.email !== st.email || b.accountId !== st.accountId) return Promise.reject(bad('この端末では、指紋・顔で開く設定がオフです', 400, 'no_bio'));
+      if (g && this._now() < g.until) return Promise.reject(bad('続けて間違えたため、' + Math.ceil((g.until - this._now()) / 1000) + '秒待ってください', 429));
+      if (this._now() >= b.pwAt + BIO_DAYS * 86400000) return Promise.reject(bad('前にパスワードを入れてから' + BIO_DAYS + '日たちました。安全のため、パスワードで開いてください（開くと、また指紋・顔で開けます）', 403, 'bio_expired'));
+      return this._bioOpened(this._bioAsk(unb64(b.credId), unb64(b.salt)), b);
+    }
+    async _bioOpened(p, b) {
       const st = this.st;
-      if (!st) throw bad('ログインしてください', 401, 'login');
-      const b = await this.s.get('bio');
-      if (!b || b.email !== st.email || b.accountId !== st.accountId) throw bad('この端末では、指紋・顔で開く設定がオフです', 400, 'no_bio');
-      const g = await this._guard();
-      if (this._now() < g.until) throw bad('続けて間違えたため、' + Math.ceil((g.until - this._now()) / 1000) + '秒待ってください', 429);
-      if (this._now() >= b.pwAt + BIO_DAYS * 86400000) throw bad('前にパスワードを入れてから' + BIO_DAYS + '日たちました。安全のため、パスワードで開いてください（開くと、また指紋・顔で開けます）', 403, 'bio_expired');
-      const out = await this._bioOut(unb64(b.credId), unb64(b.salt));
+      const out = await this._bioRead(p);
       const dk = await tryUnwrap(b.wrapped, await bioKey(out), false);
       if (!dk) { await this.s.del('bio'); throw bad('指紋・顔の鍵が合いませんでした。パスワードで開いてから、もう一度オンにしてください', 403, 'bio_revoked'); }
+      // ほかの端末でパスワードが変わっていないか（この間に、ロックの画面の外で設定が変わっていないかも）
+      const cur = await this.s.get('bio');
+      if (!cur || cur.wrapped !== b.wrapped) throw bad('この端末では、指紋・顔で開く設定がオフです', 400, 'no_bio');
       let me;
       try { me = await this.call('GET', '/me', undefined, { auth: true, timeout: 6000 }); }
       catch (e) {
