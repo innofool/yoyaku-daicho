@@ -1987,7 +1987,12 @@
         h('div', { class: 'opts' }, ...a, h('span', { text: '-' }), ...b, applyBtn(() => { p.from = ac.ysel.value + '-' + pad(ac.msel.value); p.to = bc.ysel.value + '-' + pad(bc.msel.value); renderAnalytics().catch(fail); }), h('span', { class: 'hint', text: '※最長13ヶ月まで期間指定が可能' }))));
       if (t === 'sources') {
         const srcs = r.sources;
-        box.append(chart({ title: '予約経路', stacked: true, labels: r.rows.map((x) => ymLabel(x.ym)), series: srcs.map((s, i) => ({ name: s, color: COLORS[i % COLORS.length], values: r.rows.map((x) => x.by[s].groups) })) }));
+        // 経路別のグラフは、トレタのグラフと同じ3つに分ける（「その他」は、電話・ウォークイン・かんたんネット予約のほか全部）
+        const MAIN = ['電話', 'ウォークイン', 'かんたんネット予約'], rest = srcs.filter((s) => !MAIN.includes(s));
+        const bars = r.view === 'group' ? srcs.map((s) => [s, [s]]) : [['電話/ウォークイン', ['電話', 'ウォークイン']], ['かんたんネット予約', ['かんたんネット予約']], ['その他', rest]];
+        const graph = chart({ title: '予約経路', stacked: true, labels: r.rows.map((x) => ymLabel(x.ym)), series: bars.map(([name, keys], i) => ({ name, color: COLORS[i % COLORS.length], values: r.rows.map((x) => keys.reduce((n, k) => n + (x.by[k] ? x.by[k].groups : 0), 0)) })) });
+        if (r.view !== 'group' && rest.length) graph.append(h('p', { class: 'hint', text: 'グラフの「その他」は、' + rest.join('・') + ' を足した数です（トレタのグラフと同じ分け方）' }));
+        box.append(graph);
         const rows = [];
         const cell = (v, tot) => v + ' 組 (' + pct(v, tot) + ')';
         for (const x of r.rows) { rows.push({ cells: [ymLabel(x.ym), ...srcs.map((s) => cell(x.by[s].groups, x.total.groups)), x.total.groups + ' 組'] }); rows.push({ cells: ['', ...srcs.map((s) => x.by[s].guests + ' 名 (' + pct(x.by[s].guests, x.total.guests) + ')'), x.total.guests + ' 名'] }); }
