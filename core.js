@@ -1745,7 +1745,9 @@
           // group：まとめ（電話・ウォークイン・ネット予約・LINE・その他）／ それ以外：経路の名前ごと（トレタの表と同じ）
           const group = p.view === 'group', key = group ? (r) => r.source || 'その他' : chanOf;
           const lists = months.map((ym) => { const [a, b] = monthSpan(ym); return [ym, this._active(a, b)]; });
-          const names = group ? SOURCES : [...new Set(['ウォークイン', '電話', ...this._channels(lists.flatMap(([, l]) => l))])];
+          // 列：トレタの表にある経路は、台帳のどこかにあれば0組の月でも出す（トレタと同じ列になるように）。ほかの経路は期間の中にある時だけ
+          const known = new Set(this.db.reservations.map(chanOf).filter((k) => CHANNEL_ORDER.includes(k)));
+          const names = group ? SOURCES : this._channels([...lists.flatMap(([, l]) => l), ...['ウォークイン', '電話', ...known].map((k) => ({ channel: k }))]);
           const rows = lists.map(([ym, list]) => { const by = {}; for (const s of names) by[s] = this._sum(list.filter((r) => key(r) === s)); return { ym, by, total: this._sum(list) }; });
           return { sources: names, rows, view: group ? 'group' : 'channel' };
         }
