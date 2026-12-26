@@ -22,7 +22,7 @@
   }
   // 分析の表で、経路を並べる順番（トレタの表と同じ順。ほかの名前はこの後ろに多い順）
   const CHANNEL_ORDER = ['ウォークイン', '電話', 'かんたんネット予約', 'Google検索', 'ネット予約', 'Googleで予約', 'PayPayグルメ:Yahoo'];
-  const chanOf = (r) => r.channel || r.source || 'その他';
+  const chanOf = (r) => r.channel || r.source || '未入力'; // 経路が空の予約は「その他」と分けて「未入力」に
   const DEFAULT_RES_TAGS = ['席指定', 'ケーキ用意', 'お子様連れ', 'ご接待', 'お誕生日', 'お祝い', 'VIP', '常連様'];
   const DEFAULT_CUST_ATTRS = ['VIP', '要注意', 'アレルギー', '無断キャンセルあり', '常連さま', '高単価', '低単価', 'スタッフ知人', '同業者', '取引先', '著名人', 'ワイン好き', '左利き'];
   // お客様の項目（名前・電話以外）と長さの上限
@@ -1749,7 +1749,16 @@
           const known = new Set(this.db.reservations.map(chanOf).filter((k) => CHANNEL_ORDER.includes(k)));
           const names = group ? SOURCES : this._channels([...lists.flatMap(([, l]) => l), ...['ウォークイン', '電話', ...known].map((k) => ({ channel: k }))]);
           const rows = lists.map(([ym, list]) => { const by = {}; for (const s of names) by[s] = this._sum(list.filter((r) => key(r) === s)); return { ym, by, total: this._sum(list) }; });
-          return { sources: names, rows, view: group ? 'group' : 'channel' };
+          // 「その他」「未入力」の中身：どこから来た予約か（トレタから取り込み／この台帳で入力）を、月ごとの組数で（お客様の情報は出さない）
+          const parts = [
+            ['トレタのファイルで、経路が「その他」の予約', (r) => r.src === 'toreta' && r.source === 'その他' && !r.channel],
+            ['この台帳で、予約経路に「その他」を選んだ予約', (r) => r.src !== 'toreta' && r.source === 'その他' && !r.channel],
+            ['トレタのファイルで、経路が空の予約', (r) => r.src === 'toreta' && !r.source && !r.channel],
+            ['この台帳で、予約経路を選ばずに入れた予約', (r) => r.src !== 'toreta' && !r.source && !r.channel],
+          ];
+          const other = parts.map(([label, f]) => ({ label, col: group || label.includes('「その他」') ? 'その他' : '未入力', months: lists.map(([ym, l]) => ({ ym, ...this._sum(l.filter(f)) })).filter((x) => x.groups) }))
+            .filter((x) => x.months.length);
+          return { sources: names, rows, view: group ? 'group' : 'channel', other };
         }
         const rows = months.map((ym) => {
           const [a, b] = monthSpan(ym), all = res.filter((r) => r.date >= a && r.date <= b);

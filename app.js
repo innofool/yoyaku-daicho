@@ -1994,7 +1994,12 @@
         const tg = r.rows.reduce((q2, x) => q2 + x.total.groups, 0), tp = r.rows.reduce((q2, x) => q2 + x.total.guests, 0);
         rows.push({ total: true, cells: ['合計', ...srcs.map((s) => cell(r.rows.reduce((q2, x) => q2 + x.by[s].groups, 0), tg)), tg + ' 組'] });
         rows.push({ total: true, cells: ['', ...srcs.map((s) => r.rows.reduce((q2, x) => q2 + x.by[s].guests, 0) + ' 名 (' + pct(r.rows.reduce((q2, x) => q2 + x.by[s].guests, 0), tp) + ')'), tp + ' 名'] });
-        box.append(h('div', { class: 'card' }, table(['日付', ...srcs, '合計'], rows)), now());
+        box.append(h('div', { class: 'card' }, table(['日付', ...srcs, '合計'], rows)));
+        // 「その他」「未入力」の列に入っている予約の中身（どこから来た予約か）
+        if (r.other && r.other.length) box.append(h('div', { class: 'card' }, h('h3', { text: '「その他」' + (r.view === 'group' ? '' : '「未入力」') + 'の列に入っている予約' }),
+          h('ul', null, r.other.map((x) => h('li', { text: '［' + x.col + '］' + x.label + '：' + x.months.map((m) => ymLabel(m.ym) + ' ' + m.groups + '組 ' + m.guests + '名').join('、') }))),
+          h('p', { class: 'hint', text: '予約台帳で予約を開き、「予約経路」を正しい経路に直すと、その列に移ります。トレタのファイルの経路の書き方は、取り込み画面の「中身の例を見る」で確かめられます。' })));
+        box.append(now());
       } else {
         box.append(chart({ title: 'キャンセル', stacked: true, labels: r.rows.map((x) => ymLabel(x.ym)), series: [{ name: '予約取消', color: '#e8562a', values: r.rows.map((x) => x.cancel.groups) }, { name: 'No Show', color: '#f08080', values: r.rows.map((x) => x.noshow.groups) }, { name: 'ウェブ取消', color: '#f9c0cb', values: r.rows.map((x) => x.web.groups) }, { name: 'キャンセル率', type: 'line', color: '#374151', values: r.rows.map((x) => (x.all.groups ? (x.total.groups / x.all.groups) * 100 : 0)) }], unitR: '%' }));
         const rows = [];
