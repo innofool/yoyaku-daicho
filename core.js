@@ -9,6 +9,20 @@
   const VISITED = new Set(['seated', 'left']);
   const SOURCES = ['電話', 'ウォークイン', 'ネット予約', 'LINE', 'その他'];
   const OLD_SOURCE = { 店頭: 'ウォークイン', 飛び込み: 'ウォークイン', ネット: 'ネット予約' };
+  // 予約経路の名前（トレタの「かんたんネット予約」「Googleで予約」など）を、5つのまとめ（SOURCES）のどれかに当てはめる
+  function chanGroup(x) {
+    const t = String(x || '').normalize('NFKC');
+    if (!t.trim()) return '電話';
+    if (SOURCES.includes(t.trim())) return t.trim();
+    if (/電話|tel|phone/i.test(t)) return '電話';
+    if (/walk|ウォーク|飛び込み|店頭|来店/i.test(t)) return 'ウォークイン';
+    if (/line/i.test(t)) return 'LINE';
+    if (/web|ネット|yahoo|paypay|食べログ|tabelog|ぐるなび|gnavi|一休|ikyu|hot\s*pepper|ホットペッパー|google|retty|ozmall|オズモール|instagram|予約サイト/i.test(t)) return 'ネット予約';
+    return 'その他';
+  }
+  // 分析の表で、経路を並べる順番（トレタの表と同じ順。ほかの名前はこの後ろに多い順）
+  const CHANNEL_ORDER = ['ウォークイン', '電話', 'かんたんネット予約', 'Google検索', 'ネット予約', 'Googleで予約', 'PayPayグルメ:Yahoo'];
+  const chanOf = (r) => r.channel || r.source || 'その他';
   const DEFAULT_RES_TAGS = ['席指定', 'ケーキ用意', 'お子様連れ', 'ご接待', 'お誕生日', 'お祝い', 'VIP', '常連様'];
   const DEFAULT_CUST_ATTRS = ['VIP', '要注意', 'アレルギー', '無断キャンセルあり', '常連さま', '高単価', '低単価', 'スタッフ知人', '同業者', '取引先', '著名人', 'ワイン好き', '左利き'];
   // お客様の項目（名前・電話以外）と長さの上限
@@ -599,6 +613,18 @@
       }
       for (const r of d.reservations) {
         if (OLD_SOURCE[r.source]) r.source = OLD_SOURCE[r.source];
+        if (r.channel == null) {
+          // 前の版は、トレタの経路の名前を予約のメモに「経路：〜」で残していた。名前を経路に戻し、メモからその行を外す
+          r.channel = '';
+          const m = r.src === 'toreta' && typeof r.memo === 'string' ? /(?:^|\n)経路：([^\n]*)$/.exec(r.memo) : null;
+          if (m) {
+            const name = str(m[1].normalize('NFKC').trim(), 40);
+            if (name && chanGroup(name) === (r.source || 'その他')) {
+              r.memo = r.memo.slice(0, m.index);
+              if (!SOURCES.includes(name)) r.channel = name;
+            }
+          }
+        }
         if (r.kids == null) r.kids = 0;
         if (r.adults == null) r.adults = r.guests - r.kids;
         if (r.adultsMin == null) r.adultsMin = r.adults;
@@ -705,9 +731,17 @@
       });
     }
 
+    // 台帳にある経路の名前（まとめの5つ以外）を、トレタの表と同じ順に（ほかは多い順）
+    _channels(list) {
+      const n = new Map();
+      for (const r of list) { const k = chanOf(r); n.set(k, (n.get(k) || 0) + 1); }
+      const rank = (k) => { const i = CHANNEL_ORDER.indexOf(k); return i < 0 ? 1e6 - n.get(k) : i; };
+      return [...n.keys()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, 'ja'));
+    }
     bootstrap() {
       const d = this.db;
-      return { settings: d.settings, tables: d.tables, floors: d.floors || [], courses: d.courses, sources: SOURCES, staff: d.staff, resTags: d.resTags, custAttrs: d.custAttrs, free: d.free, counts: { customers: d.customers.length, reservations: d.reservations.length } };
+      const channels = this._channels(d.reservations.filter((r) => r.channel));
+      return { settings: d.settings, tables: d.tables, floors: d.floors || [], courses: d.courses, sources: SOURCES, channels, staff: d.staff, resTags: d.resTags, custAttrs: d.custAttrs, free: d.free, counts: { customers: d.customers.length, reservations: d.reservations.length } };
     }
 
     updateSettings(input) {
@@ -1234,15 +1268,7 @@
         if (/^(1|true|yes|y|はい|○|◯|●|✓|済|済み|キャンセル|キャンセル済み?|cancel|cancell?ed|取消|取消済み?|取り消し)$/i.test(t)) return true;
         return !!dateTimeIn(t) && /\d{4}/.test(t);
       };
-      const srcOf = (x) => {
-        const t = String(x || '').normalize('NFKC');
-        if (!t.trim()) return '電話';
-        if (/電話|tel|phone/i.test(t)) return '電話';
-        if (/walk|ウォーク|飛び込み|店頭|来店/i.test(t)) return 'ウォークイン';
-        if (/line/i.test(t)) return 'LINE';
-        if (/web|ネット|yahoo|食べログ|tabelog|ぐるなび|gnavi|一休|ikyu|hot\s*pepper|ホットペッパー|google|retty|ozmall|オズモール|instagram|予約サイト/i.test(t)) return 'ネット予約';
-        return 'その他';
-      };
+      const srcOf = chanGroup;
       this._bulk = true;
       try {
       rows.forEach((row, i) => {
@@ -1313,12 +1339,12 @@
           else { courseMemo.push(part); if (extCourses.length < 10) extCourses.push({ name: str(name, 60), count: Math.min(count || guests, 300) }); }
         }
         const source = srcOf(v.source || v.sourceKey);
+        const channel = str(String(v.source || '').normalize('NFKC').trim(), 40); // トレタの経路の名前（Googleで予約など）をそのまま残す
         const nameIn = [v.lastName, v.firstName].filter(Boolean).join(' ');
         const memo = [v.memo,
           v.opt1 && 'オプション1：' + v.opt1, v.opt2 && 'オプション2：' + v.opt2,
           v.courseTotal && String(v.courseTotal).replace(/[^\d]/g, '') !== '' && +String(v.courseTotal).replace(/[^\d]/g, '') > 0 && 'コース金額：' + v.courseTotal,
           v.resName && normText(v.resName) !== normText(nameIn) && 'ご予約名：' + v.resName,
-          (source === 'ネット予約' || source === 'その他') && v.source && '経路：' + v.source,
         ].filter(Boolean).join('\n');
         const tags = String(v.tags || '').split(/[,、，/／|｜\n]+/).map((x) => x.trim()).filter(Boolean);
         // お客様：トレタの顧客IDで、取り込んだお客様とつなぐ。なければ電話番号とお名前で探す（なければ新しく登録）
@@ -1342,7 +1368,7 @@
         const cur = v.toretaResId ? byRes.get(v.toretaResId) : null;
         try {
           const out = this.saveReservation({
-            date: at.d, time: at.t, stayMin, resetMin: cur ? cur.resetMin : slot.reset, ...input, tableIds, courses, extCourses, source, memo, tags,
+            date: at.d, time: at.t, stayMin, resetMin: cur ? cur.resetMin : slot.reset, ...input, tableIds, courses, extCourses, source, channel, memo, tags,
             staff: v.staff || (cur && cur.staff) || '', status, allowOverlap: true, // ファイルの担当者が空の時は、台帳で入れた担当者を消さない
             ...(customerId ? { customerId } : cur ? {} : { customerId: null }),
           }, cur ? cur.id : undefined);
@@ -1442,7 +1468,7 @@
           '来店日時': r.date.replace(/-/g, '/') + ' ' + r.time + '〜' + toTime(toMin(r.time) + r.stayMin),
           '人数': range(r.guestsMin, r.guests) + (r.kids ? '（お子様' + range(r.kidsMin, r.kids) + '）' : ''),
           'テーブル': r.tableIds.map((t) => (d.tables.find((x) => x.id === t) || {}).name).filter(Boolean).join('、'),
-          'コース': courses, '予約タグ': r.tags.join('、'), 'メモ': str(r.memo, 200), '予約経路': r.source || '', '担当者': r.staff || '',
+          'コース': courses, '予約タグ': r.tags.join('、'), 'メモ': str(r.memo, 200), '予約経路': r.channel || r.source || '', '担当者': r.staff || '',
           '自由項目': r.free || '', '時間制限': r.timeLimit ? 'あり' : 'なし', 'リセットタイム': (r.resetMin || 0) + '分', '状態': STATUS_NAME[r.status] || r.status,
         },
       };
@@ -1465,8 +1491,14 @@
       const status = input.status == null ? (cur ? cur.status : 'booked') : str(input.status, 10);
       if (!STATUSES.includes(status)) throw bad('状態が正しくありません');
       const tableIds = [...new Set(Array.isArray(input.tableIds) ? input.tableIds.map(String) : [])].filter((t) => d.tables.some((x) => x.id === t));
-      const source = str(input.source, 20);
+      // 予約経路：source は5つのまとめ、channel はトレタなどの経路の名前（Googleで予約など。まとめと同じ時は空）
+      // channel を渡さない時：まとめが前と同じなら前の名前を残す。source に経路の名前が来た時は、まとめを決めて名前を残す
+      let source = str(input.source, 40), channel;
+      if (input.channel != null) { channel = str(String(input.channel).normalize('NFKC').trim(), 40); if (!source && channel) source = chanGroup(channel); }
+      else if (!source || SOURCES.includes(source)) channel = cur && cur.source === source ? cur.channel || '' : '';
+      else { channel = str(source.normalize('NFKC').trim(), 40); source = chanGroup(channel); }
       if (source && !SOURCES.includes(source)) throw bad('予約経路が正しくありません');
+      if (channel === source || SOURCES.includes(channel)) { if (SOURCES.includes(channel)) source = channel; channel = ''; }
 
       // 人数：大人・お子様それぞれ「最小〜最大」。最大の合計を人数として席に使う
       let adults, kids;
@@ -1510,7 +1542,7 @@
         timeLimit: input.timeLimit != null ? !!input.timeLimit : !!(cur && cur.timeLimit),
         resetMin: int(input.resetMin == null || input.resetMin === '' ? (cur ? cur.resetMin || 0 : 0) : input.resetMin, 0, 180, 'リセットタイム'),
         guests, guestsMin: adultsMin + kidsMin, adults, adultsMin, kids, kidsMin,
-        tableIds, customerId: cur ? cur.customerId : null, courses, courseId: courses[0] ? courses[0].courseId : '', source, memo: str(input.memo, 1000), status,
+        tableIds, customerId: cur ? cur.customerId : null, courses, courseId: courses[0] ? courses[0].courseId : '', source, channel, memo: str(input.memo, 1000), status,
         staff: str(input.staff != null ? input.staff : cur && cur.staff, 30),
         tags: Array.isArray(input.tags) ? [...new Set(input.tags.map((t) => str(t, 20)).filter(Boolean))].slice(0, 20) : (cur && cur.tags) || [],
         free, createdAt: cur ? cur.createdAt : now, updatedAt: now, history: cur ? cur.history : [],
@@ -1710,8 +1742,12 @@
       if (kind === 'sources' || kind === 'cancels') {
         const months = ymRange(p.from || ymAdd(ymNow, -5), p.to || ymNow);
         if (kind === 'sources') {
-          const rows = months.map((ym) => { const [a, b] = monthSpan(ym), list = this._active(a, b); const by = {}; for (const s of SOURCES) by[s] = this._sum(list.filter((r) => (r.source || 'その他') === s)); return { ym, by, total: this._sum(list) }; });
-          return { sources: SOURCES, rows };
+          // group：まとめ（電話・ウォークイン・ネット予約・LINE・その他）／ それ以外：経路の名前ごと（トレタの表と同じ）
+          const group = p.view === 'group', key = group ? (r) => r.source || 'その他' : chanOf;
+          const lists = months.map((ym) => { const [a, b] = monthSpan(ym); return [ym, this._active(a, b)]; });
+          const names = group ? SOURCES : [...new Set(['ウォークイン', '電話', ...this._channels(lists.flatMap(([, l]) => l))])];
+          const rows = lists.map(([ym, list]) => { const by = {}; for (const s of names) by[s] = this._sum(list.filter((r) => key(r) === s)); return { ym, by, total: this._sum(list) }; });
+          return { sources: names, rows, view: group ? 'group' : 'channel' };
         }
         const rows = months.map((ym) => {
           const [a, b] = monthSpan(ym), all = res.filter((r) => r.date >= a && r.date <= b);
@@ -1826,7 +1862,7 @@
         rows.push(['#' + r.no, r.date, r.time, toTime(toMin(r.time) + r.stayMin), r.adultsMin === r.adults ? r.adults : r.adultsMin + '-' + r.adults, r.kidsMin === r.kids ? r.kids : r.kidsMin + '-' + r.kids, r.guests,
           r.tableIds.map((t) => (d.tables.find((x) => x.id === t) || {}).name).filter(Boolean).join('/'), c ? c.name : '', c ? c.kana : '', c ? c.phone : '', c ? c.phone2 : '', c ? c.company : '',
           r.courses.map((x) => { const k = d.courses.find((y) => y.id === x.courseId); return k ? k.name + '×' + x.count : ''; }).filter(Boolean).join('/'),
-          r.source, r.tags.join('/'), r.free, r.memo, label[r.status], r.staff, new Date(r.createdAt).toLocaleString('ja-JP'), new Date(r.updatedAt).toLocaleString('ja-JP'), b ? b.visits : '']);
+          r.channel || r.source, r.tags.join('/'), r.free, r.memo, label[r.status], r.staff, new Date(r.createdAt).toLocaleString('ja-JP'), new Date(r.updatedAt).toLocaleString('ja-JP'), b ? b.visits : '']);
       }
       this._log('予約のCSVを書き出し', from + '〜' + to);
       return this._csv(rows);
@@ -1843,7 +1879,7 @@
         const c = r.customerId && d.customers.find((x) => x.id === r.customerId);
         const course = d.courses.find((x) => x.id === r.courseId);
         rows.push([r.date, r.time, r.stayMin, r.guests, ts.map((t) => t.name).join('/'), ts.map((t) => t.pos).filter(Boolean).join('/'),
-          c ? c.no : '', order.get(r.id) || '', course ? course.name : '', r.source, label[r.status]]);
+          c ? c.no : '', order.get(r.id) || '', course ? course.name : '', r.channel || r.source, label[r.status]]);
       }
       this._log('レジ連携用の一覧を書き出し', from + '〜' + to);
       return this._csv(rows);

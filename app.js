@@ -1289,7 +1289,7 @@
       date: r.date, start: r.time, end: toTime(toMin(r.time) + r.stayMin), timeLimit: r.timeLimit, resetMin: r.resetMin || 0,
       adultsMin: r.adultsMin, adults: r.adults, kidsMin: r.kidsMin, kids: r.kids, tableIds: [...r.tableIds],
       phone: c.phone || '', phone2: c.phone2 || '', lastKana: c.lastKana || '', firstKana: c.firstKana || '', lastName: c.lastName || '', firstName: c.firstName || '', company: c.company || '',
-      courses: r.courses.length ? r.courses.map((x) => ({ ...x })) : [{ courseId: '', count: '' }], memo: r.memo, tags: [...r.tags], free: r.free || '', source: r.source || '', staff: r.staff || '',
+      courses: r.courses.length ? r.courses.map((x) => ({ ...x })) : [{ courseId: '', count: '' }], memo: r.memo, tags: [...r.tags], free: r.free || '', source: r.channel || r.source || '', staff: r.staff || '',
       customer: r.customer || null, hits: [],
     };
   }
@@ -1413,7 +1413,7 @@
       fld('メモ', bind('memo', h('textarea', { rows: 3 }))),
       fld('予約タグ', tagBox),
       S.boot.free.options.length ? fld(S.boot.free.label, sel('free', [['', ''], ...S.boot.free.options.map((o) => [o, o])])) : null,
-      fld('予約経路', sel('source', [['', ''], ...S.boot.sources.map((s) => [s, s])])));
+      fld('予約経路', sel('source', [['', ''], ...[...new Set([...S.boot.sources, ...(S.boot.channels || []), f.source].filter(Boolean))].map((s) => [s, s])])));
     nextOnEnter(body);
     // 下のボタン
     foot.append(h('div', { class: 'err', id: 'pn-err' }), h('div', { class: 'row2' }, h('button', { class: 'primary-line', text: '予約内容を確認', onclick: toConfirm })));
@@ -1488,7 +1488,7 @@
         line('人数', guestsText(r)),
         line('テーブル', tableNames(r.tableIds) || 'ウェイティング（席なし）'),
         line('コース', courseList(r, (n, k) => n + (k ? ' ×' + k : '')).join('、')),
-        line('予約経路', r.source),
+        line('予約経路', r.channel || r.source),
         line('予約タグ', r.tags.join('・')),
         line('担当者', r.staff),
         line('状態', STATUS[r.status] || st),
@@ -1555,7 +1555,7 @@
     return {
       date: f.date, time: f.start, endTime: f.end, timeLimit: f.timeLimit, resetMin: +f.resetMin || 0,
       adults: f.adults === '' ? 0 : +f.adults, adultsMin: f.adultsMin === '' ? '' : +f.adultsMin, kids: +f.kids || 0, kidsMin: f.kidsMin === '' ? '' : +f.kidsMin,
-      tableIds: f.tableIds, courses: f.courses.filter((x) => x.courseId), memo: f.memo, tags: f.tags, free: f.free, source: f.source, staff: f.staff,
+      tableIds: f.tableIds, courses: f.courses.filter((x) => x.courseId), memo: f.memo, tags: f.tags, free: f.free, source: S.boot.sources.includes(f.source) ? f.source : '', channel: S.boot.sources.includes(f.source) ? '' : f.source, staff: f.staff,
       status: P.r ? P.r.status : 'booked',
       // 別の方に替わった時はつなぎ直す（前の方の登録は書き換えない）
       customerId: f.customer && !(nameChanged(f) && f.nameAs === 'other') ? f.customer.id : null,
@@ -1626,7 +1626,7 @@
       c && c.allergy ? ln('⚠', h('span', { class: 'err', text: c.allergy })) : null,
       h('hr'), r.tags.length ? ln('🏷', r.tags.join(', ')) : null,
       courseList(r).length ? ln('🍽', courseList(r, (n, k) => n + ' ' + k + '名').join(', ')) : null,
-      r.memo ? ln('📝', r.memo) : null, r.free ? ln('◇', S.boot.free.label + '：' + r.free) : null, r.source ? ln('☏', '予約経路：' + r.source) : null,
+      r.memo ? ln('📝', r.memo) : null, r.free ? ln('◇', S.boot.free.label + '：' + r.free) : null, r.source || r.channel ? ln('☏', '予約経路：' + (r.channel || r.source)) : null,
       r.staff ? ln('✎', '担当者：' + r.staff) : null,
       r.flags.length ? ln('!', r.flags.map((f) => h('span', { class: 'badge flag f2', text: f }))) : null));
     const stRow = h('div', { class: 'st-row' });
@@ -1979,14 +1979,15 @@
     }
     if (t === 'sources' || t === 'cancels') {
       const p = ap[t] || (ap[t] = { from: C.ymAdd(ymNow, -5), to: ymNow });
-      const r = await api('GET', '/analytics?' + qs({ kind: t, from: p.from, to: p.to, today: S.today }));
+      const r = await api('GET', '/analytics?' + qs({ kind: t, from: p.from, to: p.to, today: S.today, ...(t === 'sources' ? { view: p.view || 'channel' } : {}) }));
       const a = ymSelects(p.from), ac = a.pop(), b = ymSelects(p.to), bc = b.pop();
       box.append(h('div', { class: 'card' },
-        t === 'sources' ? h('div', { class: 'opts' }, h('label', null, h('input', { type: 'radio', checked: true }), '予約経路（月別）'), h('label', null, h('input', { type: 'radio', disabled: true }), '予約経路（全店舗）')) : null,
+        t === 'sources' ? h('div', { class: 'opts' }, ...[['channel', '経路別（トレタと同じ）'], ['group', 'まとめ（電話・ウォークイン・ネット予約・LINE・その他）']].map(([v, label]) =>
+          h('label', null, h('input', { type: 'radio', name: 'srcview', checked: (p.view || 'channel') === v, onchange: () => { p.view = v; renderAnalytics().catch(fail); } }), label))) : null,
         h('div', { class: 'opts' }, ...a, h('span', { text: '-' }), ...b, applyBtn(() => { p.from = ac.ysel.value + '-' + pad(ac.msel.value); p.to = bc.ysel.value + '-' + pad(bc.msel.value); renderAnalytics().catch(fail); }), h('span', { class: 'hint', text: '※最長13ヶ月まで期間指定が可能' }))));
       if (t === 'sources') {
         const srcs = r.sources;
-        box.append(chart({ title: '予約経路', stacked: true, labels: r.rows.map((x) => ymLabel(x.ym)), series: srcs.map((s, i) => ({ name: s, color: COLORS[i], values: r.rows.map((x) => x.by[s].groups) })) }));
+        box.append(chart({ title: '予約経路', stacked: true, labels: r.rows.map((x) => ymLabel(x.ym)), series: srcs.map((s, i) => ({ name: s, color: COLORS[i % COLORS.length], values: r.rows.map((x) => x.by[s].groups) })) }));
         const rows = [];
         const cell = (v, tot) => v + ' 組 (' + pct(v, tot) + ')';
         for (const x of r.rows) { rows.push({ cells: [ymLabel(x.ym), ...srcs.map((s) => cell(x.by[s].groups, x.total.groups)), x.total.groups + ' 組'] }); rows.push({ cells: ['', ...srcs.map((s) => x.by[s].guests + ' 名 (' + pct(x.by[s].guests, x.total.guests) + ')'), x.total.guests + ' 名'] }); }
@@ -2140,7 +2141,7 @@
       run: (body, m, o) => L.importReservations(body, m, o),
       pastOption: true,
       // 中身の例として出してよい列（お客様の情報が入らない列だけ）
-      sample: ['start', 'end', 'cancel', 'visit', 'source', 'tables', 'courses'],
+      sample: ['start', 'end', 'cancel', 'visit', 'source', 'sourceKey', 'webRef', 'tables', 'courses'],
       done: (r) => '取り込みました：新しく ' + (r.added || 0) + '件・入れ替え ' + (r.updated || 0) + '件' + (r.first ? '（' + r.first.replace(/-/g, '/') + ' 〜 ' + r.last.replace(/-/g, '/') + ' の予約）' : '')
         + (r.pastVisits || r.pastCancels ? '。そのうち過去の来店 ' + (r.pastVisits || 0) + '件・過去のキャンセル／No Show ' + (r.pastCancels || 0) + '件' : '')
         + '。取り込まなかった予約：過去 ' + (r.past || 0) + '件・キャンセル／No Show ' + (r.cancelled || 0) + '件・ご来店済み ' + (r.visited || 0) + '件・読めなかった ' + (r.skipped || 0) + '件'
@@ -2256,6 +2257,7 @@
               }
             }
             await persist();
+            S.boot = await api('GET', '/bootstrap'); // 予約の入力欄で選べる経路（Googleで予約など）を新しくする
             fileIn.value = '';
             area.replaceChildren(...[h('p', { text: K.done(sum) }),
               sum.problems.length ? h('details', null, h('summary', { text: '確かめてほしい行（' + sum.problems.length + '件）' }), h('ul', null, sum.problems.slice(0, 200).map((x) => h('li', { text: x })))) : null].filter(Boolean));
